@@ -92,3 +92,16 @@ The example uses a cgroup inode. Supply actual metadata from your container runt
 Flush periodically and before shutdown. Each batch holds at most `max_packets` UDP datagrams (64 by default). Each packet carries as many whole newline-separated records as fit in `max_packet_bytes` (1432 by default). A full batch returns `Error.Full` without losing earlier records. Flush it and retry the rejected call. Oversized records return `Error.Invalid` and events also have an 8 KiB limit. Keep packet sizes within both the network MTU and the Agent receive buffer.
 
 A successful UDP send means the local socket accepted the datagram. UDP provides no delivery acknowledgement. If a send fails, the unsent packets remain in the batch. For an alternate transport or an offline test, use `datadog.Stats.batch(config)?` and inspect the borrowed strings in `stats.packets()`. Call `stats.discard(n)` after sending the first `n` packets or `stats.clear()` to drop them all.
+
+## Blood runtime gauges
+
+Call this from a representative worker at a regular reporting interval, then flush the batch as usual.
+
+```blood
+let sample = datadog.Runtime.snapshot(std.perf.rss_bytes(), std.perf.peak_rss_bytes())
+stats.runtime(sample)?
+```
+
+The host application supplies optional current and peak process RSS in bytes. Call `datadog.Runtime.snapshot()` without arguments to omit both. The snapshot also reads the calling thread's cumulative allocation count, allocated bytes and buffer copy count. These counters measure work since the thread started. They do not measure live heap size. Use a single consistent worker per metric series.
+
+The gauge names are `runtime.blood.rss_bytes`, `runtime.blood.peak_rss_bytes`, `runtime.blood.thread.heap_allocs`, `runtime.blood.thread.heap_bytes` and `runtime.blood.thread.buffer_copies`. Unavailable RSS readings are omitted. The configured namespace prefix and tags apply to all five.
