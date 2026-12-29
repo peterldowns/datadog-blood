@@ -1,0 +1,178 @@
+/// An opt-in std.Log provider. Recording runs under a mutex, transport always runs outside it.
+namespace datadog
+
+/// Control surface available under `provide { datadog.Instrument(client, .Info) }`.
+pub shareable service Recorder {
+    /// The innermost active span on this job, if any.
+    fn current() -> Option<Context>;
+    /// Move out all completed traces. Open traces stay in the provider.
+    fn take_traces() -> Vec<Trace>;
+    /// Count capacity or recording failures since entering this provider.
+    fn dropped() -> u64;
+}
+
+@derive(Copy)
+priv struct Frame {
+    job: u64,
+    thread: u64,
+    group: u64,
+    index: u64,
+    context: std.log.SpanContext,
+}
+
+priv struct Group {
+    trace: Trace,
+    open: u64,
+}
+
+priv struct Recording {
+    live: Vec<Group> = [],
+    stack: Vec<Frame> = [],
+    ready: Vec<Trace> = [],
+    dropped: u64 = 0,
+}
+
+// A job can run inline on its parent's thread. Only use thread identity outside jobs.
+priv fn find_frame(r: Recording, explicit: Option<std.log.SpanContext>) -> Option<Frame> {
+    let job = std.tasks.job_id()
+    let thread = std.perf.thread_id()
+    for k in 0..r.stack.len() {
+        let frame = r.stack[r.stack.len() - 1 - k]
+        if explicit is .Some(id) {
+            if id.trace_id == frame.context.trace_id && id.span_id == frame.context.span_id { return .Some(frame) }
+        } else if job == frame.job && (job != 0 || thread == frame.thread) {
+            return .Some(frame)
+        }
+    }
+    .None
+}
+
+priv fn current_context(r: Recording) -> Option<Context> {
+    let frame = find_frame(r, .None)?
+    let result = try r.live[frame.group].trace.context(frame.index)
+    result.ok()
+}
+
+priv fn apply_fields(mut trace: Trace, index: u64, fields: [std.log.Field]) {
+    for field in fields {
+        match field {
+            .Str(key, value) => trace.tag(index, key.to_owned(), value.to_owned()) ?? (),
+            .Bool(key, value) => trace.tag(index, key.to_owned(), if value { "true" } else { "false" }) ?? (),
+            .Int(key, value) => trace.metric(index, key.to_owned(), value.to_f64()) ?? (),
+            .Uint(key, value) => trace.metric(index, key.to_owned(), value.to_f64()) ?? (),
+            .Float(key, value) => trace.metric(index, key.to_owned(), value) ?? (),
+        }
+    }
+}
+
+priv fn record_begin(
+    mut r: Recording, client: Client, target: str, parent: Option<std.log.SpanContext>,
+    name: str, fields: [std.log.Field],
+) -> (std.log.SpanContext, Option<std.log.SpanId>) needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let found = find_frame(r, parent)
+    let (group, index, parent_id) = if found is .Some(f) {
+        let child = r.live[f.group].trace.child(f.index, name)?
+        (f.group, child, Option.Some(f.context.span_id))
+    } else {
+        if r.ready.len() + r.live.len() >= client.config.max_traces { fail .Full }
+        let trace = if parent is .Some(p) {
+            client.trace(name, .Some(Context.from_log(p)))?
+        } else { client.trace(name)? }
+        let pid: Option<std.log.SpanId> = if parent is .Some(p) { .Some(p.span_id) } else { .None }
+        r.live.push(Group { trace: move trace, open: 0 })
+        (r.live.len() - 1, 0u64, pid)
+    }
+    let .Some(context) = r.live[group].trace.context(index)?.log_context() else {
+        fail Error.Invalid { detail: "empty span identity" }
+    }
+    if !target.is_empty() { r.live[group].trace.tag(index, "component", target)? }
+    apply_fields(mut r.live[group].trace, index, fields)
+    r.live[group].open += 1
+    r.stack.push(Frame { job: std.tasks.job_id(), thread: std.perf.thread_id(), group, index, context })
+    (context, parent_id)
+}
+
+priv fn record_end(mut r: Recording, context: std.log.SpanContext, status: std.log.SpanStatus, fields: [std.log.Field])
+    needs { std.sys.Clock } fails { Error } {
+    for k in 0..r.stack.len() {
+        let i = r.stack.len() - 1 - k
+        if r.stack[i].context != context { continue }
+        let f = r.stack.remove(i) catch { _ => fail .Closed }
+        let g = f.group
+        if status is .Error {
+            r.live[g].trace.error(f.index, "Error", "operation failed")?
+        }
+        apply_fields(mut r.live[g].trace, f.index, fields)
+        r.live[g].trace.finish(f.index)?
+        r.live[g].open -= 1
+        if r.live[g].open == 0 {
+            let done = r.live.swap_remove(g) catch { _ => fail .Closed }
+            // swap_remove moved the final group into g. Keep all of its live handles valid.
+            let previous = r.live.len()
+            for frame in mut r.stack {
+                if frame.group == previous { frame.group = g }
+            }
+            r.ready.push(move done.trace)
+        }
+        return
+    }
+    fail .Closed
+}
+
+priv fn close_recording(move state: std.sync.Mutex<Recording>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Capture std.Log events and spans. Logs go directly to stdout. Drain via Recorder.take_traces
+/// periodically and before leaving the scope. Forked tasks can pass an explicit parent to span_at.
+pub layer Instrument(client: Client, min_level: std.log.Level): std.Log, Recorder
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let state: std.sync.Mutex<Recording> = std.sync.Mutex.new<Recording>(Recording {})
+    defer close_recording(move state)
+
+    fn enabled(level: std.log.Level, _target: str) -> bool { level >= min_level }
+
+    fn current() -> Option<Context> {
+        std.sync.Mutex.with(state) { mut r => current_context(r) }
+    }
+
+    fn dropped() -> u64 {
+        std.sync.Mutex.with(state) { mut r => r.dropped }
+    }
+
+    fn take_traces() -> Vec<Trace> {
+        std.sync.Mutex.with(state) { mut r => std.mem.replace(mut r.ready, []) }
+    }
+
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        if level < min_level { return }
+        let correlation = if ctx is .Some(c) {
+            Option.Some(Context.from_log(c))
+        } else { std.sync.Mutex.with(state) { mut r => current_context(r) } }
+        if (try client.log(level, msg, fields, correlation, target)).is_err() {
+            std.sync.Mutex.with(state) { mut r => r.dropped += 1 }
+        }
+    }
+
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field])
+        -> Option<std.log.SpanOpen> {
+        if level < min_level || !client.config.trace_enabled { return .None }
+        let result = std.sync.Mutex.with(state) { mut r =>
+            try record_begin(mut r, client, target, parent, name, fields)
+        }
+        match result {
+            .Ok(pair) => .Some(std.log.SpanOpen.new(pair.0, pair.1, std.sys.Clock.now())),
+            .Err(_) => {
+                std.sync.Mutex.with(state) { mut r => r.dropped += 1 }
+                .None
+            },
+        }
+    }
+
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let (context, _, _) = std.log.SpanOpen.into_parts(move open)
+        std.sync.Mutex.with(state) { mut r =>
+            if (try record_end(mut r, context, status, fields)).is_err() { r.dropped += 1 }
+        }
+    }
+}

@@ -2,6 +2,7 @@ namespace datadog
 
 /// Process RSS (when available) and cumulative counters on the calling Blood thread.
 /// Capture before encoding to exclude the allocations made by the current sample.
+@derive(Copy)
 pub struct Runtime {
     pub rss_bytes: Option<u64>,
     pub peak_rss_bytes: Option<u64>,

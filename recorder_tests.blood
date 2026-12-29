@@ -1,0 +1,84 @@
+namespace datadog
+
+test "std.Log nested spans correlate logs and drain only completed traces" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, std.sys.Dns.Memory } {
+        let client = Client.start(Config {})?
+        provide { Instrument(client, .Info) } {
+            std.Log.debug("hidden")
+            let root = std.Log.span("checkout", [.Str("channel", "web")])
+            let child = std.Log.span_at(.Info, "db", .None, "select", [.Uint("rows", 3)])
+            std.Log.info("reading")
+            let id = Recorder.current()
+            child.end_with(.Error, [.Str("error.msg", "missing")])
+            let after = Recorder.current()
+            let early = Recorder.take_traces()
+            root.end()
+            let traces = Recorder.take_traces()
+            assert early.is_empty() && traces.len() == 1
+            assert traces[0].len() == 2
+            assert traces[0].span(1)?.failed
+            assert traces[0].span(1)?.parent_id == traces[0].span()?.span_id
+            assert traces[0].span(1)?.metrics.get("rows")? == 3.0
+            assert traces[0].span(1)?.meta.get("error.msg")? == "missing"
+            assert traces[0].span()?.meta.get("channel")? == "web"
+            assert Recorder.current().is_none() && Recorder.dropped() == 0
+            let .Some(inner) = id else { fail Error.Closed }
+            let .Some(outer) = after else { fail Error.Closed }
+            assert inner.span_id != outer.span_id
+            let log = std.sys.Stdio.Capture.stdout_text()?
+            assert !log.contains("hidden")
+            assert log.contains("\"dd.span_id\":\"${inner.span_id}\"")
+        }
+    }
+}
+
+test "std.Log handles out of order close and bounded recording" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, std.sys.Dns.Memory } {
+        let client = Client.start(Config { max_spans: 2, max_traces: 1 })?
+        provide { Instrument(client, .Info) } {
+            let root = std.Log.span("job")
+            let child = std.Log.span("work")
+            let extra = std.Log.span("over")
+            let active = extra.is_active()
+            extra.end()
+            root.end()
+            let early = Recorder.take_traces()
+            child.end()
+            std.Log.span("full").end()
+            assert !active && early.is_empty()
+            assert Recorder.dropped() == 2
+            assert Recorder.take_traces().len() == 1
+            std.Log.with_span("next") { std.Log.info("ok") }
+            assert Recorder.take_traces().len() == 1
+        }
+    }
+}
+
+priv fn on_job(parent: Option<std.log.SpanContext>) needs { std.Log } {
+    let span = std.Log.span_at(.Info, "job", parent, "job.run")
+    std.Log.span("inner").end()
+    span.end()
+}
+
+test "a fork starts independently unless given an explicit parent" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let client = Client.start(Config {})?
+        provide { Instrument(client, .Info) } {
+            let root = std.Log.span("outer")
+            let parent = root.context()
+            scope {
+                let a = fork { on_job(.None) }
+                let b = fork { on_job(parent) }
+                a.join_ok()
+                b.join_ok()
+            }
+            root.end()
+            let traces = Recorder.take_traces()
+            assert traces.len() == 2
+            assert traces[0].len() == 2 && traces[1].len() == 3
+            assert traces[0].span()?.parent_id == 0
+            assert traces[1].span(1)?.parent_id == traces[1].span()?.span_id
+            assert traces[0].context()?.trace_id != traces[1].context()?.trace_id
+        }
+    }
+}

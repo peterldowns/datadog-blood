@@ -1,0 +1,7 @@
+Package {
+    name: "example"
+    entry: "example.main"
+    deps: [
+        Dep { name: "datadog", caps: [.Clock, .Env, .Net, .Random, .Stdio] }
+    ]
+}

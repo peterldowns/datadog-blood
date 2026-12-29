@@ -1,0 +1,23 @@
+/// Existing std.Log call sites can be instrumented by one enclosing provider.
+namespace example.scoped
+
+priv fn handle() needs { std.Log } {
+    let span = std.Log.span("worker.process", [.Str("queue", "synthetic")])
+    defer span.end()
+    std.Log.with_span("validate") {
+        std.Log.info("Validated job", [.Int("items", 2)])
+    }
+}
+
+pub fn main() fails { datadog.Error } {
+    provide { std.sys.Host } {
+        let client = datadog.Client.start(datadog.Config {
+            service: "bloodlang-sdk-smoke", env: "bloodlang-sdk-sandbox", source: "bloodlang-sdk-smoke",
+        })?
+        provide { datadog.Instrument(client, .Info) } {
+            handle()
+            let pending = datadog.Recorder.take_traces()
+            client.flush_traces(mut pending)?
+        }
+    }
+}

@@ -2,6 +2,6 @@ Package {
     name: "datadog"
     version: "0.1.0"
     caps: [.Clock, .Env, .Random, .Net, .Stdio]
-    toolchain: "0.0.26"
+    test_caps: [.Scheduler]
     deps: [Dep { name: "msgpack", source: .Blood }]
 }
