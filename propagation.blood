@@ -1,0 +1,370 @@
+/// Datadog and W3C distributed trace carriers.
+namespace datadog
+
+priv const BAGGAGE_BYTES: u64 = 8192
+priv const BAGGAGE_ITEMS: u64 = 64
+priv const DATADOG_TAG_BYTES: u64 = 512
+priv const TRACESTATE_BYTES: u64 = 512
+priv const TRACESTATE_ITEMS: u64 = 32
+
+/// A span identity and its propagation state. Datadog headers carry the low
+/// 64 bits in decimal and the high 64 bits in the `_dd.p.tid` trace tag.
+/// Treat extracted tags and baggage as untrusted data.
+pub struct Context {
+    pub trace_high: u64 = 0
+    pub trace_id: u64
+    pub span_id: u64
+    /// User reject (-1), automatic reject (0), automatic keep (1) or user keep (2).
+    pub priority: i64 = 1
+    pub origin: str = ""
+    /// Only `_dd.p.*` keys, excluding `_dd.p.tid` which comes from trace_high.
+    pub trace_tags: Map<str, str> = Map.new()
+    /// Other vendors' W3C tracestate entries, in order.
+    pub tracestate: str = ""
+    /// W3C trace flags. Sampling follows priority on injection.
+    pub flags: u8 = 0
+    /// Most recent Datadog span when a W3C intermediary changed the parent.
+    pub last_parent: str = ""
+    /// Unencoded W3C baggage. Never put credentials or personal data here.
+    pub baggage: Map<str, str> = Map.new()
+}
+
+/// Whether this identity can be injected into a W3C trace carrier.
+pub fn Context.is_valid(c: Context) -> bool {
+    (c.trace_high != 0 || c.trace_id != 0) && c.span_id != 0 && c.priority >= -1 && c.priority <= 2
+}
+
+/// The full, zero-padded 32-digit lowercase trace ID.
+pub fn Context.trace_hex(c: Context) -> str {
+    "${std.text.fmt_hex_u64(c.trace_high, 16)}${std.text.fmt_hex_u64(c.trace_id, 16)}"
+}
+
+/// The zero-padded 16-digit lowercase parent ID for outgoing requests.
+pub fn Context.span_hex(c: Context) -> str {
+    std.text.fmt_hex_u64(c.span_id, 16)
+}
+
+/// Select trace formats independently of W3C baggage, which travels in
+/// its own header. Both uses Datadog first and W3C as the fallback.
+@derive(Copy, std.Eq)
+pub enum Propagation { Both, Datadog, TraceContext }
+
+/// Convert to the standard logging identity, preserving non-sampling flags.
+pub fn Context.log_context(c: Context) -> Option<std.log.SpanContext> {
+    if !c.is_valid() { return .None }
+    let sampled: u8 = if c.priority > 0 { 1 } else { 0 }
+    .Some(std.log.SpanContext {
+        trace_id: std.log.TraceId.from_u64s(c.trace_high, c.trace_id)?
+        span_id: std.log.SpanId.from_u64(c.span_id)?
+        flags: (c.flags & 0xfe) | sampled
+    })
+}
+
+priv fn printable(s: str, allow_tab: bool = false) -> bool {
+    for i in 0..s.len() {
+        if allow_tab && s.byte(i) == 9 { continue }
+        if s.byte(i) < 32 || s.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn valid_origin(value: str) -> bool {
+    !value.is_empty() && value.len() <= 256 && printable(value) && value == value.trim()
+}
+
+priv fn propagatable_tag(key: str, value: str) -> bool {
+    if key.len() > DATADOG_TAG_BYTES || !key.starts_with("_dd.p.") || key.len() <= 6 || key == "_dd.p.tid" { return false }
+    for i in 6..key.len() {
+        let b = key.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' { return false }
+    }
+    !value.is_empty() && value.len() <= DATADOG_TAG_BYTES && printable(value) && !value.contains(",")
+}
+
+priv fn inject_datadog(c: Context, mut out: Map<str, str>) {
+    // A valid 128-bit W3C ID can have an all-zero low word. Datadog decimal IDs cannot.
+    if c.trace_id == 0 { return }
+    out.insert("x-datadog-trace-id", "${c.trace_id}")
+    out.insert("x-datadog-parent-id", "${c.span_id}")
+    out.insert("x-datadog-sampling-priority", "${c.priority}")
+    if valid_origin(c.origin) { out.insert("x-datadog-origin", c.origin.clone()) }
+    let tags = ""
+    if c.trace_high != 0 { tags.push("_dd.p.tid=${std.text.fmt_hex_u64(c.trace_high, 16)}") }
+    for key in c.trace_tags.keys_view() {
+        let .Some(value) = c.trace_tags.get_view(key) else { continue }
+        if !propagatable_tag(key, value) { continue }
+        let sep = if tags.is_empty() { "" } else { "," }
+        let entry = "$sep$key=$value"
+        if tags.len() + entry.len() <= DATADOG_TAG_BYTES { tags.push(entry) }
+    }
+    if !tags.is_empty() { out.insert("x-datadog-tags", move tags) }
+}
+
+priv fn valid_state_key_part(part: str, allow_digit: bool) -> bool {
+    if part.is_empty() { return false }
+    let first = part.byte(0)
+    if !std.text.is_ascii_lower(first) && !(allow_digit && std.text.is_ascii_digit(first)) { return false }
+    for i in 1..part.len() {
+        let b = part.byte(i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b)
+            && b != '_' && b != '-' && b != '*' && b != '/' { return false }
+    }
+    true
+}
+
+priv fn valid_state_key(key: str) -> bool {
+    if key.len() > 256 { return false }
+    let pair = std.text.split_once(key, "@") ?? return valid_state_key_part(key, false)
+    pair.before.len() <= 241 && pair.after.len() <= 14
+        && valid_state_key_part(pair.before, true) && valid_state_key_part(pair.after, false)
+}
+
+// Invalid optional tracestate never invalidates a well-formed traceparent.
+priv fn state_members(raw: str) -> Map<str, str> {
+    let members: Map<str, str> = Map.new()
+    if raw.is_empty() || raw.len() > TRACESTATE_BYTES || !printable(raw, true) { return members }
+    for part in raw.split(",") {
+        let member = part.trim()
+        if member.is_empty() { continue }
+        let pair = std.text.split_once(member, "=") ?? return Map.new()
+        if members.len() == TRACESTATE_ITEMS || !valid_state_key(pair.before) || members.contains(pair.before)
+            || pair.after.is_empty() || pair.after.len() > 256 || pair.after.contains("=")
+            || !printable(pair.after) { return Map.new() }
+        members.insert(move pair.before, move pair.after)
+    }
+    members
+}
+
+priv fn append_state(mut dd: str, key: str, value: str) {
+    let encoded = value.replace("~", "_").replace("=", "~").replace(",", "_").replace(";", "_")
+    let entry = ";$key:$encoded"
+    if dd.len() + entry.len() <= 256 { dd.push(entry) }
+}
+
+priv fn encode_state(c: Context) -> str {
+    let dd = "s:${c.priority};p:${c.span_hex()}"
+    if valid_origin(c.origin) { append_state(mut dd, "o", c.origin) }
+    for key in c.trace_tags.keys_view() {
+        let .Some(value) = c.trace_tags.get_view(key) else { continue }
+        if propagatable_tag(key, value) { append_state(mut dd, "t.${key[6..key.len()]}", value) }
+    }
+    let state = "dd=$dd"
+    let others = state_members(c.tracestate)
+    let count: u64 = 1
+    for key in others.keys_view() {
+        if key == "dd" { continue }
+        let entry = ",$key=${others.get(key) ?? ""}"
+        if count == TRACESTATE_ITEMS || state.len() + entry.len() > TRACESTATE_BYTES { break }
+        state.push(entry)
+        count += 1
+    }
+    state
+}
+
+priv fn baggage_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !std.text.is_ascii_alnum(b) && std.bytes.find_byte_opt("!#$%&'*+-.^_`|~", b).is_none() { return false }
+    }
+    true
+}
+
+priv fn encode_baggage(items: Map<str, str>) -> str {
+    let out = ""
+    let count: u64 = 0
+    for key in items.keys_view() {
+        let .Some(value) = items.get_view(key) else { continue }
+        if key.len() + value.len() > BAGGAGE_BYTES || !baggage_key(key) { continue }
+        let entry = if out.is_empty() { "$key=" } else { ",$key=" }
+        std.enc.push_percent(mut entry, value, .Component)
+        if entry.len() + out.len() > BAGGAGE_BYTES { continue }
+        out.push(entry)
+        count += 1
+        if count == BAGGAGE_ITEMS { break }
+    }
+    out
+}
+
+/// Build outgoing headers in a selected trace format. Baggage is optional.
+/// Invalid identities yield no headers.
+pub fn Context.inject_with(c: Context, style: Propagation, baggage: bool) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let .Some(span) = c.log_context() else { return out }
+    if style != .TraceContext { inject_datadog(c, mut out) }
+    if style != .Datadog {
+        out.insert("traceparent", span.to_traceparent())
+        out.insert("tracestate", encode_state(c))
+    }
+    if baggage {
+        let items = encode_baggage(c.baggage)
+        if !items.is_empty() { out.insert("baggage", move items) }
+    }
+    out
+}
+
+/// Build Datadog, W3C Trace Context and W3C baggage headers.
+pub fn Context.inject(c: Context) -> Map<str, str> {
+    c.inject_with(.Both, true)
+}
+
+// Only copy recognized headers and cap values before allocating. Reject
+// duplicate case variants rather than letting map iteration decide identity.
+priv fn trace_headers(raw: Map<str, str>, style: Propagation, baggage: bool) -> Option<Map<str, str>> {
+    let out: Map<str, str> = Map.new()
+    for name in raw.keys_view() {
+        if name.len() > 32 { continue }
+        let key = std.text.ascii_lower_str(name)
+        let limit: u64 = match key {
+            "x-datadog-trace-id" | "x-datadog-parent-id" | "x-datadog-sampling-priority"
+            | "x-datadog-origin" | "x-datadog-tags" => if style == .TraceContext { 0 } else { DATADOG_TAG_BYTES }
+            "traceparent" | "tracestate" => if style == .Datadog { 0 } else { TRACESTATE_BYTES }
+            "baggage" => if baggage { BAGGAGE_BYTES } else { 0 }
+            _ => 0
+        }
+        if limit == 0 { continue }
+        if out.contains(key) { return .None }
+        let .Some(value) = raw.get_view(name) else { continue }
+        if value.len() > limit || !printable(value, true) {
+            out.insert(move key, "")
+            continue
+        }
+        out.insert(move key, value.to_owned().trim())
+    }
+    .Some(move out)
+}
+
+priv fn decimal_id(text: str) -> Option<u64> {
+    if text.len() > 20 || text.starts_with("+") { return .None }
+    let id = std.num.parse_u64(text) ?? return .None
+    if id == 0 { return .None }
+    .Some(id)
+}
+
+priv fn sampling_priority(text: str) -> Option<i64> {
+    match text {
+        "-1" => .Some(-1)
+        "0" => .Some(0)
+        "1" => .Some(1)
+        "2" => .Some(2)
+        _ => .None
+    }
+}
+
+priv fn parse_datadog(h: Map<str, str>) -> Option<Context> {
+    let trace = decimal_id(h.get("x-datadog-trace-id") ?? "")?
+    let parent = decimal_id(h.get("x-datadog-parent-id") ?? "")?
+    let priority = sampling_priority(h.get("x-datadog-sampling-priority") ?? "1")?
+    let c = Context { trace_id: trace, span_id: parent, priority }
+    let origin = h.get("x-datadog-origin") ?? ""
+    if valid_origin(origin) { c.origin = move origin }
+    let tags = h.get("x-datadog-tags") ?? ""
+    for entry in tags.split(",") {
+        let kv = std.text.split_once(entry, "=") ?? continue
+        if kv.before == "_dd.p.tid" {
+            if std.log.SpanId.from_hex(kv.after) is .Some(id) { c.trace_high = id.as_u64() }
+        } else if propagatable_tag(kv.before, kv.after) {
+            c.trace_tags.insert(move kv.before, move kv.after)
+        }
+    }
+    .Some(move c)
+}
+
+priv fn parse_dd_state(mut c: Context, dd: str) {
+    for part in dd.split(";") {
+        let pair = std.text.split_once(part, ":") ?? continue
+        let value = pair.after.replace("~", "=")
+        match pair.before {
+            "s" => {
+                // Traceparent wins over contradictory sampling information.
+                if sampling_priority(value) is .Some(p) && (p > 0) == (c.priority > 0) {
+                    c.priority = p
+                }
+            }
+            "p" => {
+                if std.log.SpanId.from_hex(value) is .Some(id) && id.as_u64() != c.span_id {
+                    c.last_parent = move value
+                }
+            }
+            "o" => { if valid_origin(value) { c.origin = move value } }
+            _ => {
+                if pair.before.starts_with("t.") {
+                    let key = "_dd.p.${pair.before[2..pair.before.len()]}"
+                    if propagatable_tag(key, value) { c.trace_tags.insert(move key, move value) }
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_w3c(h: Map<str, str>) -> Option<Context> {
+    let raw = h.get("traceparent") ?? ""
+    let parent = std.log.SpanContext.parse_traceparent(raw)?
+    let c = Context {
+        trace_high: parent.trace_id.hi()
+        trace_id: parent.trace_id.lo()
+        span_id: parent.span_id.as_u64()
+        priority: if parent.is_sampled() { 1 } else { 0 }
+        flags: parent.flags
+    }
+    let members = state_members(h.get("tracestate") ?? "")
+    for key in members.keys_view() {
+        let value = members.get(key) ?? continue
+        if key == "dd" {
+            parse_dd_state(mut c, value)
+        } else {
+            if !c.tracestate.is_empty() { c.tracestate.push(",") }
+            c.tracestate.push("$key=$value")
+        }
+    }
+    .Some(move c)
+}
+
+priv fn valid_baggage_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 33 || b > 126 || b == '"' || b == '\\' || b == ',' || b == ';' { return false }
+    }
+    true
+}
+
+priv fn parse_baggage(header: str) -> Map<str, str> {
+    let items: Map<str, str> = Map.new()
+    for entry in header.split(",") {
+        let end = entry.find(";") ?? entry.len()
+        let pair = std.text.split_once(entry[0..end], "=") ?? continue
+        let key = pair.before.trim()
+        let wire = pair.after.trim()
+        if !baggage_key(key) || items.contains(key) || !valid_baggage_value(wire) { continue }
+        let value = ""
+        std.enc.push_percent_decode(mut value, wire) ?? continue
+        items.insert(move key, move value)
+        if items.len() == BAGGAGE_ITEMS { break }
+    }
+    items
+}
+
+/// Extract the first valid identity using the selected trace formats.
+/// Do not merge state from two different traces or parents.
+pub fn extract_with(headers: Map<str, str>, style: Propagation, baggage: bool) -> Option<Context> {
+    let h = trace_headers(headers, style, baggage)?
+    let w3c = parse_w3c(h)
+    let c = if parse_datadog(h) is .Some(dd) {
+        if w3c is .Some(other) && dd.trace_id == other.trace_id && dd.trace_high == other.trace_high
+            && dd.span_id == other.span_id {
+            dd.tracestate = other.tracestate.clone()
+            dd.flags = other.flags
+            dd.last_parent = other.last_parent.clone()
+        }
+        move dd
+    } else {
+        w3c?
+    }
+    if baggage { c.baggage = parse_baggage(h.get("baggage") ?? "") }
+    .Some(move c)
+}
+
+/// Read Datadog, W3C Trace Context and W3C baggage from case-insensitive HTTP headers.
+pub fn extract(headers: Map<str, str>) -> Option<Context> {
+    extract_with(headers, .Both, true)
+}

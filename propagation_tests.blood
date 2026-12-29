@@ -1,0 +1,204 @@
+namespace datadog
+
+test "context uses exact unsigned 64-bit words" {
+    let c = Context { trace_id: 1, span_id: 2 }
+    assert c.trace_hex() == "00000000000000000000000000000001"
+    assert c.span_hex() == "0000000000000002"
+    let child = c.clone()
+    child.baggage.insert("key", "value")
+    assert c.baggage.is_empty()
+    assert child.is_valid()
+}
+
+test "inject Datadog and W3C from one identity" {
+    let c = Context {
+        trace_high: 0x1111111111111111
+        trace_id: std.u64.MAX
+        span_id: 2
+        priority: 2
+        origin: "rum"
+        tracestate: "other=state,dd=old"
+    }
+    c.baggage.insert("key", "comma, space + ☃")
+    c.trace_tags.insert("_dd.p.dm", "-3")
+    c.trace_tags.insert("_dd.p.foo", "a=b")
+    let h = c.inject()
+    assert h.get("x-datadog-trace-id")? == "18446744073709551615"
+    assert h.get("x-datadog-parent-id")? == "2"
+    assert h.get("x-datadog-sampling-priority")? == "2"
+    assert h.get("x-datadog-origin")? == "rum"
+    assert h.get("x-datadog-tags")? == "_dd.p.tid=1111111111111111,_dd.p.dm=-3,_dd.p.foo=a=b"
+    assert h.get("traceparent")? == "00-1111111111111111ffffffffffffffff-0000000000000002-01"
+    assert h.get("tracestate")? == "dd=s:2;p:0000000000000002;o:rum;t.dm:-3;t.foo:a~b,other=state"
+    assert h.get("baggage")? == "key=comma%2C%20space%20%2B%20%E2%98%83"
+}
+
+test "Datadog decimal headers are case insensitive and checked for overflow" {
+    let h: Map<str, str> = Map.new()
+    h.insert("X-Datadog-Trace-ID", " 18446744073709551615\t")
+    h.insert("x-DATADOG-Parent-id", "1")
+    h.insert("x-datadog-tags", "_dd.p.dm=-0,_dd.p.tid=ffffffffffffffff,private=ignored,_dd.p.foo=bar")
+    let remote = extract(h)
+    assert remote.is_some()
+    if remote is .Some(c) {
+        assert c.trace_id == std.u64.MAX && c.trace_high == std.u64.MAX && c.span_id == 1
+        assert c.trace_tags.len() == 2
+        assert c.trace_tags.get("_dd.p.dm")? == "-0"
+        assert c.trace_tags.get("_dd.p.foo")? == "bar"
+        assert c.priority == 1
+    }
+    for bad in ["18446744073709551616", "-1", "+1", "10,2", "0", "", "٠", "1\r\n"] {
+        h.insert("X-Datadog-Trace-ID", bad.clone())
+        assert extract(h).is_none()
+    }
+    h.insert("X-Datadog-Trace-ID", "1")
+    h.insert("x-datadog-parent-id", "2")
+    assert extract(h).is_none()
+}
+
+test "W3C only preserves other vendors and most recent Datadog parent" {
+    let h: Map<str, str> = Map.new()
+    h.insert("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03")
+    h.insert("Tracestate", "rojo=00f067aa0ba902b7, dd=s:2;p:ffffffffffffffff;o:rum;t.dm:-4;t.foo:a~b,1@vendor=state")
+    h.insert("baggage", "id=one%20two;property,ok=+,bad=%XX,key=,id=ignored")
+    let remote = extract(h)
+    assert remote.is_some()
+    if remote is .Some(c) {
+        assert c.trace_high == 0x4bf92f3577b34da6 && c.trace_id == 0xa3ce929d0e0e4736
+        assert c.span_id == 0x00f067aa0ba902b7
+        assert c.priority == 2 && c.origin == "rum"
+        assert c.last_parent == "ffffffffffffffff"
+        assert c.trace_tags.get("_dd.p.foo")? == "a=b"
+        assert c.trace_tags.get("_dd.p.dm")? == "-4"
+        assert c.tracestate == "rojo=00f067aa0ba902b7,1@vendor=state"
+        assert c.baggage.len() == 3
+        assert c.baggage.get("id")? == "one two"
+        assert c.baggage.get("ok")? == "+"
+        assert c.baggage.get("key")? == ""
+        let out = c.inject_with(.TraceContext, false)
+        assert out.len() == 2
+        assert out.get("traceparent")? == h.get("Traceparent")?
+        assert out.get("tracestate")?.contains("p:00f067aa0ba902b7")
+    }
+}
+
+test "W3C invalid states do not invalidate valid parents or override sampled bits" {
+    let h: Map<str, str> = Map.new()
+    h.insert("traceparent", "00-11111111111111110000000000000000-1111111111111111-00")
+    for state in ["dd=s:2", "a=abc,a=xyz", "UPPER=bad", "a=hello\r\n", "dd=s:1,dd=s:1"] {
+        h.insert("tracestate", state.clone())
+        let remote = extract(h)
+        assert remote.is_some()
+        if remote is .Some(c) {
+            assert c.priority == 0 && c.trace_id == 0
+            assert c.tracestate.is_empty()
+            assert c.inject_with(.Datadog, false).is_empty()
+            assert c.inject().get("traceparent")? == h.get("traceparent")?
+        }
+    }
+    for bad in [
+        "00-11111111111111110000000000000000-0000000000000000-00"
+        "00-00000000000000000000000000000000-1111111111111111-01"
+        "00-11111111111111110000000000000000-1111111111111111-01-01"
+        "ff-11111111111111110000000000000000-1111111111111111-01"
+        "00-AAAAAAAAAAAAAAAA0000000000000000-1111111111111111-00"
+    ] {
+        h.insert("traceparent", bad.clone())
+        assert extract(h).is_none()
+    }
+}
+
+test "mixed carriers prefer Datadog, using W3C only for matching state or fallback" {
+    let c = Context { trace_id: 77, span_id: 88, tracestate: "rojo=abc" }
+    c.baggage.insert("key", "a%20, b")
+    let h = c.inject()
+    let matched = extract(h)
+    assert matched.is_some()
+    if matched is .Some(remote) {
+        assert remote.tracestate == "rojo=abc"
+        assert remote.baggage.get("key")? == "a%20, b"
+    }
+    h.insert("x-datadog-parent-id", "3")
+    let conflicting = extract_with(h, .Both, false)
+    assert conflicting.is_some()
+    if conflicting is .Some(remote) {
+        assert remote.span_id == 3 && remote.tracestate.is_empty() && remote.baggage.is_empty()
+    }
+    h.insert("x-datadog-trace-id", "0")
+    assert extract_with(h, .Datadog, true).is_none()
+    let fallback = extract(h)
+    assert fallback.is_some()
+    if fallback is .Some(remote) { assert remote.span_id == 88 }
+}
+
+test "invalid and oversized context fields never create extra headers" {
+    let c = Context { trace_id: 5, span_id: 6, trace_high: 7, origin: "rum\r\nExtra: header" }
+    c.trace_tags.insert("_dd.p.tid", "0000000000000001")
+    c.trace_tags.insert("_dd.p.inj", "x,foo=y")
+    c.trace_tags.insert("_dd.p.newline", "x\r\n")
+    c.baggage.insert("bad;key", "value")
+    c.baggage.insert("ok", "a\r\nb")
+    for i in 0..128 {
+        c.trace_tags.insert("_dd.p.key$i", "value$i")
+        c.baggage.insert("field$i", "value$i")
+    }
+    let h = c.inject()
+    let tags = h.get("x-datadog-tags")?
+    assert tags.starts_with("_dd.p.tid=0000000000000007")
+    assert !tags.contains("inj") && !tags.contains("newline") && tags.len() <= 512
+    assert h.get("tracestate")?.len() <= 259
+    assert !h.contains("x-datadog-origin")
+    let baggage = h.get("baggage")?
+    assert baggage.starts_with("ok=a%0D%0Ab,") && baggage.split(",").len() == 64
+    for key in h.keys_view() { assert printable(h.get(key)?) }
+    c.span_id = 0
+    assert c.inject().is_empty()
+}
+
+test "propagation preserves nonzero unsigned IDs and priority" (seed: u64, mut random: std.Tape) {
+    let c = Context {
+        trace_high: seed
+        trace_id: random.pick(std.u64.MAX) + 1
+        span_id: random.pick(std.u64.MAX) + 1
+        priority: random.pick(4).to_i64() - 1
+    }
+    for style in [Propagation.Datadog, Propagation.TraceContext, Propagation.Both] {
+        let remote = extract(c.inject_with(style, false))
+        assert remote.is_some()
+        if remote is .Some(decoded) {
+            assert decoded.trace_id == c.trace_id && decoded.trace_high == c.trace_high
+            assert decoded.span_id == c.span_id && decoded.priority == c.priority
+        }
+    }
+}
+
+test "header byte limits and duplicate rejection apply before parsing" {
+    let c = Context { trace_id: 10, span_id: 20 }
+    let h = c.inject_with(.Datadog, false)
+    let over = ""
+    for i in 0..8200 { over.push("a") }
+    h.insert("x-datadog-tags", "_dd.p.tid=ffffffffffffffff,_dd.p.test=$over")
+    h.insert("baggage", "key=first,second=$over")
+    let parsed = extract(h)
+    assert parsed.is_some()
+    if parsed is .Some(remote) {
+        assert remote.trace_high == 0 && remote.baggage.is_empty()
+    }
+    h.insert("X-Datadog-Tags", "_dd.p.tid=1111111111111111")
+    assert extract(h).is_none()
+}
+
+test "Datadog requires positive IDs and a recognized priority when supplied" {
+    let c = Context { trace_id: 10, span_id: 20 }
+    let h = c.inject_with(.Datadog, false)
+    for priority in ["", "-2", "+1", "3", "1.0", "1\n"] {
+        h.insert("x-datadog-sampling-priority", priority.clone())
+        assert extract(h).is_none()
+    }
+    h.insert("x-datadog-sampling-priority", "-1")
+    h.insert("x-datadog-parent-id", "0")
+    assert extract(h).is_none()
+    h.insert("x-datadog-parent-id", "18446744073709551615")
+    assert extract(h).is_some()
+    assert extract_with(h, .TraceContext, false).is_none()
+}
