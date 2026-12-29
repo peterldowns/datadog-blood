@@ -1,0 +1,177 @@
+/// Common configuration for the Agent transports, tracing, structured logs and DogStatsD.
+namespace datadog
+
+/// Transport errors never include the payload or header values.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Invalid { detail: str },
+    Full,
+    Closed,
+    Transport { detail: str },
+    Http { status: u64 },
+}
+
+/// `trace_url` and `stats_url` override the corresponding host and port.
+/// The Agent holds the API key. The library never reads DD_API_KEY.
+pub struct Config {
+    pub service: str = "blood",
+    pub env: str = "",
+    pub version: str = "",
+    pub source: str = "blood",
+    pub tags: Vec<str> = [],
+    pub agent_host: str = "127.0.0.1",
+    pub trace_port: u16 = 8126,
+    pub stats_port: u16 = 8125,
+    pub trace_url: str = "",
+    pub stats_url: str = "",
+    pub timeout_ms: u64 = 2000,
+    pub trace_enabled: bool = true,
+    pub sample_rate: f64 = 1.0,
+    pub max_spans: u64 = 1000,
+    pub max_traces: u64 = 100,
+    pub namespace_prefix: str = "",
+    pub max_packet_bytes: u64 = 1432,
+    pub max_packets: u64 = 64,
+}
+
+priv fn tag_text_ok(s: str) -> bool {
+    if s.is_empty() || s.trim() != s { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 || b == '|' || b == ',' { return false }
+    }
+    true
+}
+
+priv fn validate_tags(tags: Vec<str>) fails { Error } {
+    let seen: std.Set<str> = std.Set.new()
+    for tag in tags {
+        let pos = tag.find(":") ?? tag.len()
+        let key = std.text.ascii_lower_str(tag[0..pos].clone())
+        if !tag_text_ok(tag) || key.is_empty() || key.contains(" ") {
+            fail Error.Invalid { detail: "invalid tag" }
+        }
+        if key == "service" || key == "env" || key == "version" || key == "source" || !seen.insert(key) {
+            fail Error.Invalid { detail: "reserved or duplicate tag" }
+        }
+    }
+}
+
+/// Check all shared limits and reject delimiters before constructing wire data.
+pub fn Config.validate(c: Config) fails { Error } {
+    if !tag_text_ok(c.service) || !tag_text_ok(c.source)
+        || (!c.env.is_empty() && !tag_text_ok(c.env))
+        || (!c.version.is_empty() && !tag_text_ok(c.version)) {
+        fail Error.Invalid { detail: "invalid service, source, environment or version" }
+    }
+    validate_tags(c.tags)?
+    if !(c.sample_rate >= 0.0 && c.sample_rate <= 1.0) {
+        fail Error.Invalid { detail: "trace sample rate must be between zero and one" }
+    }
+    if c.max_spans == 0 || c.max_spans > 100_000 || c.max_traces == 0 || c.max_traces > 100_000 {
+        fail Error.Invalid { detail: "invalid span or trace limit" }
+    }
+    if c.max_packets == 0 || c.max_packet_bytes == 0 || c.max_packet_bytes > 65_507 {
+        fail Error.Invalid { detail: "invalid DogStatsD packet limits" }
+    }
+    if c.timeout_ms == 0 || c.timeout_ms > 600_000 {
+        fail Error.Invalid { detail: "timeout_ms must be between 1 and 600000" }
+    }
+    let _ = trace_endpoint(c)?
+    let _ = stats_endpoint(c)?
+}
+
+/// Unified service tags plus application tags, in deterministic wire order.
+pub fn Config.unified_tags(c: Config) -> Vec<str> {
+    let out: Vec<str> = ["service:${c.service}"]
+    if !c.env.is_empty() { out.push("env:${c.env}") }
+    if !c.version.is_empty() { out.push("version:${c.version}") }
+    out.push("source:${c.source}")
+    for t in c.tags { out.push(t.clone()) }
+    out
+}
+
+priv struct Endpoint {
+    priv host: str,
+    priv port: u16,
+}
+
+priv fn endpoint(host: str, port: u16, url: str, scheme: str) -> Endpoint fails { Error } {
+    if !url.is_empty() {
+        let parsed = std.url.parse_view(url) catch { _ => fail Error.Invalid { detail: "invalid Agent URL" } }
+        if parsed.scheme != scheme || url.contains("@") || parsed.query.is_some() || parsed.fragment.is_some()
+            || parsed.path != "/" || parsed.host.is_empty() || url.ends_with(":") || url.ends_with(":/") {
+            fail Error.Invalid { detail: "expected ${scheme}://host[:port] without path, credentials, query or fragment" }
+        }
+        return checked_endpoint(parsed.host.to_owned(), parsed.port ?? port)?
+    }
+    checked_endpoint(host, port)?
+}
+
+priv fn checked_endpoint(host: str, port: u16) -> Endpoint fails { Error } {
+    let addr = if host.starts_with("[") && host.ends_with("]") {
+        host[1..host.len() - 1].clone()
+    } else { host.clone() }
+    if port == 0 || addr.is_empty() || addr.len() > 253 {
+        fail Error.Invalid { detail: "invalid Agent host or port" }
+    }
+    if addr.contains(":") {
+        let _ = std.sys.Ipv6Addr.parse(addr) catch { _ => fail Error.Invalid { detail: "invalid IPv6 host" } }
+    } else {
+        for i in 0..addr.len() {
+            let b = addr.byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+                || b == '.' || b == '-' || b == '_') {
+                fail Error.Invalid { detail: "invalid Agent hostname" }
+            }
+        }
+    }
+    Endpoint { host: addr, port }
+}
+
+priv fn trace_endpoint(c: Config) -> Endpoint fails { Error } {
+    endpoint(c.agent_host, c.trace_port, c.trace_url, "http")?
+}
+
+priv fn stats_endpoint(c: Config) -> Endpoint fails { Error } {
+    endpoint(c.agent_host, c.stats_port, c.stats_url, "udp")?
+}
+
+priv fn env_port(key: str, fallback: u16) -> u16 needs { std.sys.Env } fails { Error } {
+    let .Some(s) = std.sys.Env.var(key) else { return fallback }
+    let n = std.num.parse_u64(s) ?? 0
+    if n == 0 || n > 65535 { fail Error.Invalid { detail: "invalid $key" } }
+    n.to_u16()
+}
+
+/// Load Datadog environment variables. Explicit endpoint URLs win over port variables.
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Error } {
+    let c = Config {}
+    c.service = std.sys.Env.var("DD_SERVICE") ?? "blood"
+    c.env = std.sys.Env.var("DD_ENV") ?? ""
+    c.version = std.sys.Env.var("DD_VERSION") ?? ""
+    c.source = std.sys.Env.var("DD_SOURCE") ?? "blood"
+    c.agent_host = std.sys.Env.var("DD_AGENT_HOST") ?? "127.0.0.1"
+    c.trace_url = std.sys.Env.var("DD_TRACE_AGENT_URL") ?? ""
+    c.stats_url = std.sys.Env.var("DD_DOGSTATSD_URL") ?? ""
+    if c.trace_url.is_empty() { c.trace_port = env_port("DD_TRACE_AGENT_PORT", 8126)? }
+    if c.stats_url.is_empty() { c.stats_port = env_port("DD_DOGSTATSD_PORT", 8125)? }
+    if std.sys.Env.var("DD_TRACE_SAMPLE_RATE") is .Some(s) {
+        c.sample_rate = std.num.parse_f64(s) catch { _ => fail Error.Invalid { detail: "invalid DD_TRACE_SAMPLE_RATE" } }
+    }
+    if std.sys.Env.var("DD_TRACE_ENABLED") is .Some(s) {
+        c.trace_enabled = match std.text.ascii_lower_str(s) {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => fail Error.Invalid { detail: "invalid DD_TRACE_ENABLED" },
+        }
+    }
+    if std.sys.Env.var("DD_TAGS") is .Some(raw) {
+        let delim = if raw.contains(",") { "," } else { " " }
+        for tag in raw.split(delim) {
+            if !tag.trim().is_empty() { c.tags.push(tag.trim()) }
+        }
+    }
+    c.validate()?
+    c
+}

@@ -1,0 +1,40 @@
+namespace datadog
+
+test "config reads unified tagging and per signal URLs" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("DD_SERVICE", "store")
+        std.sys.Env.Test.set("DD_ENV", "sandbox")
+        std.sys.Env.Test.set("DD_VERSION", "v1")
+        std.sys.Env.Test.set("DD_SOURCE", "blood-ci")
+        std.sys.Env.Test.set("DD_TAGS", "team:data, region:east")
+        std.sys.Env.Test.set("DD_TRACE_AGENT_URL", "http://[::1]:8181/")
+        std.sys.Env.Test.set("DD_TRACE_AGENT_PORT", "not-a-port")
+        std.sys.Env.Test.set("DD_DOGSTATSD_PORT", "9125")
+        std.sys.Env.Test.set("DD_TRACE_SAMPLE_RATE", "0.25")
+        std.sys.Env.Test.set("DD_TRACE_ENABLED", "False")
+        let c = Config.from_env()?
+        assert c.unified_tags() == ["service:store", "env:sandbox", "version:v1", "source:blood-ci", "team:data", "region:east"]
+        assert !c.trace_enabled && c.sample_rate == 0.25
+        assert trace_endpoint(c)?.host == "::1" && trace_endpoint(c)?.port == 8181
+        assert stats_endpoint(c)?.port == 9125
+    }
+}
+
+test "invalid endpoints, rates and injected tags fail closed" {
+    for url in ["https://user:key@host", "https://example.org", "http://a:65536", "http://a:0", "http://a/path", "http://a?x", "http://a\r\nx"] {
+        let c = Config { trace_url: url.clone() }
+        assert (try c.validate()).is_err()
+    }
+    let cases: Vec<Vec<str>> = [["key:1", "KEY:2"], ["ENV:alternate"], ["x|g"], ["foo\nbar"], ["x,env:bad"]]
+    for tags in cases {
+        let c = Config { tags: tags.clone() }
+        assert (try c.validate()).is_err()
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("DD_TRACE_SAMPLE_RATE", "2")
+        assert (try Config.from_env()).is_err()
+        std.sys.Env.Test.set("DD_TRACE_SAMPLE_RATE", "0")
+        std.sys.Env.Test.set("DD_DOGSTATSD_PORT", "70000")
+        assert (try Config.from_env()).is_err()
+    }
+}
