@@ -12,10 +12,11 @@ pub struct Runtime {
 }
 
 /// Take one sample. Schedule this on a representative worker at your reporting interval.
-pub fn Runtime.snapshot() -> Runtime {
+/// Pass process-level readings from the host application to keep its OS permissions local.
+pub fn Runtime.snapshot(rss_bytes: Option<u64> = .None, peak_rss_bytes: Option<u64> = .None) -> Runtime {
     Runtime {
-        rss_bytes: std.perf.rss_bytes(),
-        peak_rss_bytes: std.perf.peak_rss_bytes(),
+        rss_bytes,
+        peak_rss_bytes,
         heap_allocs: std.perf.heap_allocs(),
         heap_bytes: std.perf.heap_bytes(),
         buffer_copies: std.perf.buffer_copies(),

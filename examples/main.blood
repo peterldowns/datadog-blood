@@ -44,7 +44,7 @@ pub fn main() fails { datadog.Error } {
 
         stats.incr("requests", ["route:basket"])?
         stats.since("request_ms", started, [])?
-        stats.runtime(datadog.Runtime.snapshot())?
+        stats.runtime(datadog.Runtime.snapshot(std.perf.rss_bytes(), std.perf.peak_rss_bytes()))?
         stats.service_check(datadog.ServiceCheck { name: "bloodlang_sdk_smoke.ready", status: .Ok })?
         stats.event(datadog.Event { title: "Blood SDK smoke", text: "Synthetic basket read", alert_type: .Success })?
         client.flush_stats(mut stats)?
