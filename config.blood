@@ -43,6 +43,11 @@ priv fn tag_text_ok(s: str) -> bool {
     true
 }
 
+priv fn reserved_tag(key: str) -> bool {
+    key == "service" || key == "env" || key == "version" || key == "source"
+        || key.starts_with("_dd.") || key == "_sampling_priority_v1"
+}
+
 priv fn validate_tags(tags: Vec<str>) fails { Error } {
     let seen: std.Set<str> = std.Set.new()
     for tag in tags {
@@ -51,7 +56,7 @@ priv fn validate_tags(tags: Vec<str>) fails { Error } {
         if !tag_text_ok(tag) || key.is_empty() || key.contains(" ") {
             fail Error.Invalid { detail: "invalid tag" }
         }
-        if key == "service" || key == "env" || key == "version" || key == "source" || !seen.insert(key) {
+        if reserved_tag(key) || !seen.insert(key) {
             fail Error.Invalid { detail: "reserved or duplicate tag" }
         }
     }

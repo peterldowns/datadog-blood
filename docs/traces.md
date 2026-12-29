@@ -43,7 +43,7 @@ Each span records a Unix start time and measures elapsed time using the monotoni
 | `trace.sql(i, system, statement)?` | Set the resource, database system, SQL type and client kind. |
 | `trace.span(i)?` | Copy the span for inspection, including IDs, timings, tags and metrics. The copy cannot change the recorded span. |
 
-String and numeric attributes with the same key replace one another. The `_dd.` prefix and `_sampling_priority_v1` are reserved. Set a failure on each span where it is relevant. For example, a failed attempt followed by a successful retry can leave the parent successful.
+String and numeric attributes with the same key replace one another. The `_dd.` prefix, `_sampling_priority_v1` and the unified keys `service`, `env`, `source` and `version` are reserved. Use `trace.service` to set a service explicitly. Set a failure on each span where it is relevant. For example, a failed attempt followed by a successful retry can leave the parent successful.
 
 ### Events and links
 
@@ -78,7 +78,7 @@ The context carries the high and low trace ID, current span ID, sampling priorit
 
 ## Sampling and export
 
-At the default sample rate of `1.0`, new traces start with automatic keep priority. A lower configured rate applies the [Datadog Knuth hash](https://github.com/DataDog/dd-trace-go/blob/main/ddtrace/tracer/sampler.go) to the low 64 bits of the trace ID. The decision is consistent for the entire trace. Resumed traces inherit the remote priority. To force a decision, call `trace.keep()?` or `trace.keep(false)?` before propagating any context. A context already handed out is a snapshot.
+At the default sample rate of `1.0`, new traces start with automatic keep priority. A lower configured rate applies the [Datadog Knuth hash](https://github.com/DataDog/dd-trace-go/blob/main/ddtrace/tracer/sampler.go) to the low 64 bits of the trace ID. The decision is consistent for the entire trace. Resumed traces inherit the remote priority. If a W3C parent has an all-zero low trace ID, the v0.4 transport cannot represent it as a parent. The library starts a fresh trace, copies baggage and records a link to the original context. To force a decision, call `trace.keep()?` or `trace.keep(false)?` before propagating any context. A context already handed out is a snapshot.
 
 | Priority | Decision |
 | --- | --- |

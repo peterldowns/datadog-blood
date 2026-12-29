@@ -19,6 +19,14 @@ pub fn Trace.start(config: Config, name: str) -> Trace needs { std.sys.Clock, st
 /// Continue an incoming trace, honoring the caller's sampling decision and parent ID.
 pub fn Trace.resume(config: Config, name: str, parent: Context) -> Trace needs { std.sys.Clock, std.sys.Random } fails { Error } {
     if !parent.is_valid() { fail .Invalid { detail: "invalid parent context" } }
+    // W3C permits a zero low word. A v0.4 Agent rejects trace_id=0, so preserve
+    // causality via a link instead of exporting an invalid span tree.
+    if parent.trace_id == 0 {
+        let fresh = Trace.start(config, name)?
+        fresh.link(0, parent)?
+        fresh.root.baggage = parent.baggage.clone()
+        return move fresh
+    }
     begin_trace(config, name, .Some(parent.clone()))?
 }
 
