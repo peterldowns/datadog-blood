@@ -1,0 +1,20 @@
+namespace datadog
+
+/// Make a reusable batch with the client's application tags, namespace and packet limits.
+pub fn Client.stats(c: Client) -> Stats fails { Error } { Stats.batch(c.config)? }
+
+/// Send each packet once. On failure, discard only the successfully submitted prefix.
+/// UDP success is local acceptance by the kernel, with no remote acknowledgment.
+pub fn Client.flush_stats(c: Client, mut stats: Stats) needs { std.sys.Net } fails { Error } {
+    if stats.packets().is_empty() { return }
+    let fd = std.sys.Net.socket(c.dogstatsd.family(), .Datagram) catch { e => fail socket_error("UDP socket", e) }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail socket_error("UDP nonblocking", e) }
+    let sent: u64 = 0
+    defer stats.discard(sent)
+    for packet in stats.packets() {
+        let n = std.sys.Net.send_to(fd, c.dogstatsd, packet) catch { e => fail socket_error("DogStatsD send", e) }
+        if n != packet.len() { fail .Transport { detail: "short DogStatsD send" } }
+        sent += 1
+    }
+}

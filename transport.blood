@@ -1,0 +1,145 @@
+/// Small, credential-free client for local Agent traffic. No global state or resident sockets.
+namespace datadog
+
+/// A validated configuration and resolved addresses. Share by borrowing or cloning.
+pub struct Client {
+    priv config: Config,
+    priv apm: std.sys.SocketAddr,
+    priv dogstatsd: std.sys.SocketAddr,
+    priv authority: str,
+}
+
+/// Resolve hostnames once at startup. Numeric IPv4 and IPv6 literals bypass DNS.
+pub fn Client.start(config: Config) -> Client needs { std.sys.Dns } fails { Error } {
+    config.validate()?
+    let apm = trace_endpoint(config)?
+    let stats = stats_endpoint(config)?
+    let host = if apm.host.contains(":") { "[${apm.host}]" } else { apm.host.clone() }
+    let dest = resolve_agent(stats)?
+    Client {
+        config: config.clone(),
+        apm: if !config.trace_enabled || apm.host == stats.host { dest.with_port(apm.port) } else { resolve_agent(apm)? },
+        dogstatsd: dest,
+        authority: "$host:${apm.port}",
+    }
+}
+
+/// Read environment variables, validate, then resolve the Agent.
+pub fn Client.from_env() -> Client needs { std.sys.Env, std.sys.Dns } fails { Error } {
+    Client.start(Config.from_env()?)?
+}
+
+priv fn resolve_agent(ep: Endpoint) -> std.sys.SocketAddr needs { std.sys.Dns } fails { Error } {
+    if (try std.sys.SocketAddr.parse_ip(ep.host, ep.port)) is .Ok(addr) { return addr }
+    let ips = std.sys.Dns.resolve(ep.host) catch { _ => fail .Transport { detail: "Agent DNS resolution failed" } }
+    let addrs = std.sys.SocketAddr.from_dns(ips, ep.port) catch { _ => fail .Transport { detail: "invalid DNS address" } }
+    if addrs.is_empty() { fail .Transport { detail: "no Agent addresses" } }
+    // Prefer IPv4 for dual-stack localhost, the default Agent bind address.
+    for addr in addrs { if addr.is_v4() { return addr } }
+    addrs[0]
+}
+
+priv fn socket_error(op: str, e: std.sys.IoError) -> Error {
+    Error.Transport { detail: "$op: ${std.text.show(e.kind)}" }
+}
+
+priv fn remaining_ns(deadline: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .Transport { detail: "Agent request timed out" } }
+    deadline - now
+}
+
+priv fn wait_ready(fd: std.os.Fd, flag: std.sys.InterestFlag, deadline: u64)
+    needs { std.sys.Clock, std.sys.Poll } fails { Error } {
+    let poll = std.sys.Poll.open() catch { e => fail socket_error("open poller", e) }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(flag)) catch { e => fail socket_error("register socket", e) }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let ns = remaining_ns(deadline)?
+        let n = std.sys.Poll.wait(mut poll, mut events, .Some(ns)) catch { e => fail socket_error("poll", e) }
+        if n > 0 { return }
+        if !poll.was_interrupted() { fail .Transport { detail: "Agent request timed out" } }
+    }
+}
+
+priv fn write_request(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let _ = remaining_ns(deadline)?
+        let result = try std.sys.Net.send_from(fd, bytes, sent)
+        match result {
+            .Ok(n) => {
+                if n == 0 { fail .Transport { detail: "Agent connection closed during write" } }
+                sent += n
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail socket_error("write", e) }
+                wait_ready(fd, .Writable, deadline)?
+            },
+        }
+    }
+}
+
+// Parse only the status line. Response bodies (including Agent sampling hints) are ignored.
+// Require a complete header terminator so truncated status lines are never acknowledged.
+priv fn agent_status(bytes: [u8]) -> u64 fails { Error } {
+    let end = std.bytes.find(bytes, 0, bytes.len(), b"\r\n")
+    if end < 12 || end == bytes.len() { fail .Transport { detail: "invalid Agent status line" } }
+    let status = std.text.from_utf8_slice(bytes[0..end]) catch { _ => fail .Transport { detail: "invalid Agent status" } }
+    if !(status.starts_with("HTTP/1.1 ") || status.starts_with("HTTP/1.0 ")) || (end > 12 && status.byte(12) != ' ') {
+        fail .Transport { detail: "invalid Agent response" }
+    }
+    let code: u64 = 0
+    for i in 9..12 {
+        let b = status.byte(i)
+        if b < '0' || b > '9' { fail .Transport { detail: "invalid Agent status code" } }
+        code = code * 10 + (b - '0').to_u64()
+    }
+    code
+}
+
+priv fn read_response(fd: std.os.Fd, deadline: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let reply = std.bytes.Bytes.new()
+    while reply.len() < 16_384 {
+        let _ = remaining_ns(deadline)?
+        let from = reply.len().saturating_sub(3)
+        let result = try std.sys.Net.recv_upto(fd, mut reply, 16_384 - reply.len())
+        match result {
+            .Ok(n) => {
+                if n == 0 { fail .Transport { detail: "truncated Agent response" } }
+                if std.bytes.find(reply, from, reply.len(), b"\r\n\r\n") < reply.len() {
+                    let code = agent_status(reply)?
+                    if code < 200 || code >= 300 { fail .Http { status: code } }
+                    return
+                }
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail socket_error("read", e) }
+                wait_ready(fd, .Readable, deadline)?
+            },
+        }
+    }
+    fail .Transport { detail: "Agent response headers exceed 16 KiB" }
+}
+
+priv fn post_traces(c: Client, payload: [u8], count: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if payload.len() > 10_000_000 { fail .Invalid { detail: "trace payload exceeds 10 MB" } }
+    let request = std.bytes.Bytes.with_capacity(payload.len() + 512)
+    request.push_str("POST /v0.4/traces HTTP/1.1\r\nHost: ${c.authority}\r\n")
+    request.push_str("Content-Type: application/msgpack\r\nContent-Length: ${payload.len()}\r\n")
+    request.push_str("X-Datadog-Trace-Count: $count\r\nDatadog-Meta-Lang: blood\r\n")
+    request.push_str("Datadog-Meta-Lang-Version: 0.0.26\r\nDatadog-Meta-Tracer-Version: 0.1.0\r\n")
+    request.push_str("Connection: close\r\n\r\n")
+    request.push_bytes(payload)
+    let ns = c.config.timeout_ms * 1_000_000
+    let deadline = std.sys.Clock.now().saturating_add(ns)
+    let fd = std.sys.Net.connect(c.apm, std.sys.poll_timespec(.Some(ns))) catch { e => fail socket_error("connect", e) }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail socket_error("set nonblocking", e) }
+    write_request(fd, request, deadline)?
+    read_response(fd, deadline)?
+}

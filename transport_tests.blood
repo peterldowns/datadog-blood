@@ -1,0 +1,39 @@
+namespace datadog
+
+test "only HTTP status codes with exactly three decimal digits parse" {
+    assert agent_status("HTTP/1.1 200 OK\r\n\r\n")? == 200
+    assert agent_status("HTTP/1.0 503 Unavailable\r\n")? == 503
+    for invalid in ["", "200\r\n", "HTTP/1.1 +20\r\n", "HTTP/1.1 200x\r\n", "HTTP/1.1 200", "NOT-HTTP 200 OK\r\n"] {
+        assert (try agent_status(invalid)).is_err()
+    }
+}
+
+test "Agent addresses respect per signal overrides with no network" {
+    provide { std.sys.Dns.Memory } {
+        let client = Client.start(Config { stats_url: "udp://[::1]:1234", trace_url: "http://127.0.0.2:2345/" })?
+        assert client.apm.text() == "127.0.0.2:2345"
+        assert client.dogstatsd.text() == "[::1]:1234"
+        assert client.authority == "127.0.0.2:2345"
+        assert (try Client.start(Config { agent_host: "unknown.invalid" })).is_err()
+    }
+}
+
+test "sending a batch drains complete UDP packets on loopback" {
+    provide { std.sys.Host } {
+        let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sock)
+        let c = Client.start(Config { stats_port: std.sys.Net.local_port(sock)?, max_packet_bytes: 50 })?
+        let stats = c.stats()?
+        stats.incr("one", [])?
+        stats.incr("two", [])?
+        assert stats.packets().len() == 2
+        c.flush_stats(mut stats)?
+        assert stats.packets().is_empty()
+        c.flush_stats(mut stats)?
+        for name in ["one", "two"] {
+            let buf = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_from(sock, mut buf, 1024)?
+            assert buf.to_str()? == "$name:1|c|#service:blood,source:blood"
+        }
+    }
+}
