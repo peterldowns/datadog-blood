@@ -1,0 +1,37 @@
+namespace datadog
+
+test "structured logs preserve types, escape keys and protect correlation" {
+    provide { std.sys.Dns.Memory, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let c = Client.start(Config { service: "basket", source: "blood-test", env: "sandbox", version: "v1" })?
+        let ctx = Context { trace_high: 1, trace_id: 12, span_id: 34 }
+        c.log(.Warn, "payment\nfailed", [
+            .Int("n", -1), .Str("n", "ignored"), .Bool("done", false), .Str("env", "evil"),
+            .Float("cost", 2.5), .Uint("x\"y", 42),
+        ], .Some(ctx), "billing")?
+        let line = std.sys.Stdio.Capture.stdout_text()?
+        assert line.lines().len() == 1
+        let json = std.json.Cursor.new(line)
+        assert json.field("dd.trace_id")?.as_str()? == "0000000000000001000000000000000c"
+        assert json.field("dd.span_id")?.as_str()? == "34"
+        assert json.field("ddsource")?.as_str()? == "blood-test"
+        assert json.field("message")?.as_str()? == "payment\nfailed"
+        assert json.field("env")?.as_str()? == "sandbox"
+        assert json.field("attributes")?.field("x\"y")?.as_u64()? == 42
+        assert json.field("attributes")?.field("n")?.as_i64()? == -1
+    }
+}
+
+test "64 bit correlation uses decimal IDs and missing context omits both" {
+    provide { std.sys.Dns.Memory, std.sys.Clock.Fixed } {
+        let c = Client.start(Config {})?
+        let ctx = Context { trace_id: 18446744073709551615, span_id: 42, priority: 0 }
+        let line = c.log_json(.Info, "ok", [], .Some(ctx.clone()))
+        assert line.contains("\"dd.trace_id\":\"18446744073709551615\"")
+        assert !c.log_json(.Info, "ok").contains("dd.span_id")
+        let .Some(native) = ctx.log_context() else {
+            assert false
+            return
+        }
+        assert Context.from_log(native).priority == 0
+    }
+}

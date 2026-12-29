@@ -39,7 +39,7 @@ priv fn resolve_agent(ep: Endpoint) -> std.sys.SocketAddr needs { std.sys.Dns } 
     addrs[0]
 }
 
-priv fn socket_error(op: str, e: std.sys.IoError) -> Error {
+priv fn io_error(op: str, e: std.sys.IoError) -> Error {
     Error.Transport { detail: "$op: ${std.text.show(e.kind)}" }
 }
 
@@ -51,13 +51,13 @@ priv fn remaining_ns(deadline: u64) -> u64 needs { std.sys.Clock } fails { Error
 
 priv fn wait_ready(fd: std.os.Fd, flag: std.sys.InterestFlag, deadline: u64)
     needs { std.sys.Clock, std.sys.Poll } fails { Error } {
-    let poll = std.sys.Poll.open() catch { e => fail socket_error("open poller", e) }
+    let poll = std.sys.Poll.open() catch { e => fail io_error("open poller", e) }
     defer { std.sys.Poll.close(mut poll) ?? () }
-    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(flag)) catch { e => fail socket_error("register socket", e) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(flag)) catch { e => fail io_error("register socket", e) }
     let events: Vec<std.sys.PollEvent> = []
     loop {
         let ns = remaining_ns(deadline)?
-        let n = std.sys.Poll.wait(mut poll, mut events, .Some(ns)) catch { e => fail socket_error("poll", e) }
+        let n = std.sys.Poll.wait(mut poll, mut events, .Some(ns)) catch { e => fail io_error("poll", e) }
         if n > 0 { return }
         if !poll.was_interrupted() { fail .Transport { detail: "Agent request timed out" } }
     }
@@ -75,7 +75,7 @@ priv fn write_request(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline: u64)
                 sent += n
             },
             .Err(e) => {
-                if !(e.kind is .WouldBlock) { fail socket_error("write", e) }
+                if !(e.kind is .WouldBlock) { fail io_error("write", e) }
                 wait_ready(fd, .Writable, deadline)?
             },
         }
@@ -117,7 +117,7 @@ priv fn read_response(fd: std.os.Fd, deadline: u64)
                 }
             },
             .Err(e) => {
-                if !(e.kind is .WouldBlock) { fail socket_error("read", e) }
+                if !(e.kind is .WouldBlock) { fail io_error("read", e) }
                 wait_ready(fd, .Readable, deadline)?
             },
         }
@@ -137,9 +137,9 @@ priv fn post_traces(c: Client, payload: [u8], count: u64)
     request.push_bytes(payload)
     let ns = c.config.timeout_ms * 1_000_000
     let deadline = std.sys.Clock.now().saturating_add(ns)
-    let fd = std.sys.Net.connect(c.apm, std.sys.poll_timespec(.Some(ns))) catch { e => fail socket_error("connect", e) }
+    let fd = std.sys.Net.connect(c.apm, std.sys.poll_timespec(.Some(ns))) catch { e => fail io_error("connect", e) }
     defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.set_nonblocking(fd, true) catch { e => fail socket_error("set nonblocking", e) }
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail io_error("set nonblocking", e) }
     write_request(fd, request, deadline)?
     read_response(fd, deadline)?
 }

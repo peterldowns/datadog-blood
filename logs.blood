@@ -1,0 +1,86 @@
+/// One-line structured logs for the Datadog Agent's file or container log collector.
+namespace datadog
+
+priv const NO_FIELDS: [std.log.Field; 0] = []
+
+priv fn log_property(mut out: std.bytes.Bytes, key: str, value: str) {
+    out.push_byte(',')
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    std.json.push_str(mut out, value)
+}
+
+priv fn log_attributes(mut out: std.bytes.Bytes, fields: [std.log.Field]) {
+    if fields.len() == 0 { return }
+    out.push_str(",\"attributes\":{")
+    let seen: std.Set<str> = std.Set.new()
+    for field in fields {
+        let key = field.key().to_owned()
+        if !seen.insert(key.clone()) { continue }
+        if seen.len() > 1 { out.push_byte(',') }
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        match field {
+            .Str(_, v) => std.json.push_str(mut out, v),
+            .Int(_, v) => out.push_i64(v),
+            .Uint(_, v) => out.push_u64(v),
+            .Float(_, v) => {
+                if v.is_finite() { out.push_str(std.json.encode(v)) } else { out.push_str("null") }
+            },
+            .Bool(_, v) => out.push_str(if v { "true" } else { "false" }),
+        }
+    }
+    out.push_byte('}')
+}
+
+/// Render one JSON object without a trailing newline. Use with a custom log sink.
+/// User fields are nested under attributes, so they cannot replace correlation data.
+pub fn Client.log_json(
+    c: Client, level: std.log.Level, message: str, fields: [std.log.Field] = NO_FIELDS,
+    context: Option<Context> = .None, target: str = "",
+) -> str needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"timestamp\":")
+    out.push_i64(std.sys.Clock.wall().ns / 1_000_000)
+    log_property(mut out, "status", level.as_str())
+    log_property(mut out, "message", message)
+    log_property(mut out, "service", c.config.service)
+    log_property(mut out, "dd.service", c.config.service)
+    log_property(mut out, "ddsource", c.config.source)
+    log_property(mut out, "ddtags", std.text.join(c.config.unified_tags(), ","))
+    if !c.config.env.is_empty() {
+        log_property(mut out, "env", c.config.env)
+        log_property(mut out, "dd.env", c.config.env)
+    }
+    if !c.config.version.is_empty() {
+        log_property(mut out, "version", c.config.version)
+        log_property(mut out, "dd.version", c.config.version)
+    }
+    if !target.is_empty() { log_property(mut out, "logger.name", target) }
+    if context is .Some(ctx) && ctx.is_valid() {
+        let id = if ctx.trace_high == 0 { "${ctx.trace_id}" } else { ctx.trace_hex() }
+        log_property(mut out, "dd.trace_id", id)
+        log_property(mut out, "dd.span_id", "${ctx.span_id}")
+    }
+    log_attributes(mut out, fields)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Write one JSON line to stdout. Configure log collection on the Agent separately.
+pub fn Client.log(
+    c: Client, level: std.log.Level, message: str, fields: [std.log.Field] = NO_FIELDS,
+    context: Option<Context> = .None, target: str = "",
+) needs { std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let line = c.log_json(level, message, fields, context, target)
+    line.push("\n")
+    std.sys.Stdio.write_out(line) catch { e => fail io_error("stdout", e) }
+}
+
+/// Convert an existing Blood span identity into a propagation context.
+pub fn Context.from_log(ctx: std.log.SpanContext) -> Context {
+    Context {
+        trace_high: ctx.trace_id.hi(), trace_id: ctx.trace_id.lo(), span_id: ctx.span_id.as_u64(),
+        priority: if ctx.is_sampled() { 1 } else { 0 }, flags: ctx.flags,
+    }
+}
