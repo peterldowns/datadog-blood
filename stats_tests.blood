@@ -1,0 +1,140 @@
+namespace datadog
+
+test "DogStatsD encodes all metric types and signed counts in order" {
+    let s = Stats.batch(Config { namespace_prefix: "shop." })?
+    s.count("orders", -42, ["region:eu"])?
+    s.incr("active", [])?
+    s.decr("active", [])?
+    s.gauge("depth", -1.5, [])?
+    s.histogram("items", 9.0, [])?
+    s.distribution("total", 15.3, [])?
+    s.timing("checkout", 0.125, [])?
+    s.set("customer", "user-42", [])?
+    let tags = "|#service:blood,source:blood"
+    let expected: Vec<str> = [
+        "shop.orders:-42|c$tags,region:eu",
+        "shop.active:1|c$tags",
+        "shop.active:-1|c$tags",
+        "shop.depth:-1.5|g$tags",
+        "shop.items:9|h$tags",
+        "shop.total:15.3|d$tags",
+        "shop.checkout:0.125|ms$tags",
+        "shop.customer:user-42|s$tags",
+    ]
+    assert s.packets().len() == 1
+    assert s.packets()[0] == std.text.join(expected, "\n")
+}
+
+test "DogStatsD supports past timestamps, packed values and origin fields" {
+    let s = Stats.batch(Config { service: "cart", env: "lab", source: "blood-test", version: "1", tags: ["team:web"] })?
+    s.set_origin(StatsOrigin { container_id: "ci-1234", external_data: "it-false,cn-foo,pu-999", cardinality: .Some(.Orchestrator) })?
+    s.count_at("orders", 12, ["tier:api"], 1656581400)?
+    let tags = "|#service:cart,env:lab,version:1,source:blood-test,team:web"
+    let origin = "|c:ci-1234|e:it-false,cn-foo,pu-999|card:orchestrator"
+    assert s.packets()[0] == "orders:12|c$tags,tier:api$origin|T1656581400"
+    s.clear()
+    s.set_origin(StatsOrigin {})?
+    s.gauge_at("pending", 0.25, [], 1656581401)?
+    s.packed("size", [.Distribution(7.0), .Distribution(11.5)], [])?
+    assert s.packets()[0] == "pending:0.25|g$tags|T1656581401\nsize:7:11.5|d$tags"
+}
+
+test "DogStatsD encodes event UTF-8 lengths after escaping newlines" {
+    let s = Stats.batch(Config { source: "blood-lab" })?
+    s.event(Event {
+        title: "München",
+        text: "ok\r\n👍",
+        timestamp: 1600000000,
+        hostname: "host1",
+        aggregation_key: "deploy",
+        alert_type: .Success,
+        priority: .Low,
+        tags: ["build:29"],
+    })?
+    assert s.packets()[0] == "_e{8,8}:München|ok\\n👍|d:1600000000|h:host1|k:deploy|p:low|s:blood-lab|t:success|#service:blood,source:blood-lab,build:29"
+}
+
+test "DogStatsD check codes, metadata and message escaping" {
+    let s = Stats.batch(Config {})?
+    let statuses: Vec<CheckStatus> = [.Ok, .Warning, .Critical, .Unknown]
+    for i in 0..statuses.len() {
+        s.service_check(ServiceCheck {
+            name: "cache ready", status: statuses[i], timestamp: 120, hostname: "a",
+            tags: ["region:west"], message: "from: redis\nnext",
+        })?
+        assert s.packets()[0] == "_sc|cache ready|$i|d:120|h:a|#service:blood,source:blood,region:west|m:from\\: redis\\nnext"
+        s.clear()
+    }
+}
+
+test "DogStatsD probabilistic sampling annotates only retained records" {
+    let s = Stats.batch(Config {})?
+    provide { std.sys.Random.Fixed } {
+        assert !s.sampled("hits", .Count(3), [], 0.0)?
+        assert !s.sampled("hits", .Count(3), [], 0.01)?
+        assert s.packets().is_empty()
+        assert s.sampled("hits", .Count(3), ["team:data"], 0.5)?
+        assert s.sampled("delay", .Timing(0.5), [], 1.0)?
+        assert (try s.sampled("bad", .Gauge(0.5), [], 0.5)).is_err()
+        let rates: Vec<f64> = [-0.1, 1.1, std.f64.NAN]
+        for rate in rates {
+            assert (try s.sampled("bad", .Distribution(1.5), [], rate)).is_err()
+        }
+    }
+    let tags = "|#service:blood,source:blood"
+    assert s.packets()[0] == "hits:3|c|@0.5$tags,team:data\ndelay:0.5|ms$tags"
+}
+
+test "DogStatsD measures fractional milliseconds with the monotonic clock" {
+    provide { std.sys.Clock.Test } {
+        let s = Stats.batch(Config {})?
+        let start = std.sys.Clock.now()
+        std.sys.Clock.Test.advance(std.time.nanos(2125000))
+        s.since("work", start, [])?
+        assert (try s.since("work", std.u64.MAX, [])).is_err()
+        assert s.packets()[0] == "work:2.125|ms|#service:blood,source:blood"
+    }
+}
+
+test "DogStatsD rolls over at the byte boundary and supports partial flush" {
+    let line = "a:1|c|#service:blood,source:blood"
+    let s = Stats.batch(Config { max_packets: 2, max_packet_bytes: line.len() * 2 + 1 })?
+    s.incr("a", [])?
+    s.incr("a", [])?
+    s.incr("b", [])?
+    s.incr("b", [])?
+    assert s.packets().len() == 2
+    assert s.packets()[0] == "$line\n$line"
+    assert (try s.incr("c", [])) is .Err(.Full)
+    s.discard(1)
+    assert s.packets().len() == 1 && s.packets()[0].starts_with("b:1")
+    s.incr("c", [])?
+    assert s.packets()[1].starts_with("c:1")
+    s.discard(42)
+    assert s.packets().is_empty()
+    let small = Stats.batch(Config { max_packet_bytes: line.len() - 1 })?
+    assert (try small.incr("a", [])).is_err()
+    assert small.packets().is_empty()
+}
+
+test "DogStatsD refuses malformed records without changing the batch" {
+    let s = Stats.batch(Config {})?
+    for name in ["", "1.x", "a|g", "x:y", "a b", "é", "a\nb"] {
+        assert (try s.incr(name, [])).is_err()
+    }
+    for tag in ["env:prod", "a,b", "x\ny", "a|g"] {
+        assert (try s.incr("x", [tag.clone()])).is_err()
+    }
+    assert (try s.metric("x", .Histogram(std.f64.INFINITY), [])).is_err()
+    assert (try s.gauge("x", std.f64.NAN, [])).is_err()
+    assert (try s.timing("x", -1.0, [])).is_err()
+    assert (try s.set("x", "foo|#other", [])).is_err()
+    assert (try s.count_at("x", 1, [], 0)).is_err()
+    assert (try s.packed("x", [], [])).is_err()
+    assert (try s.packed("x", [.Count(1), .Gauge(1.0)], [])).is_err()
+    assert (try s.set_origin(StatsOrigin { container_id: "a|#other" })).is_err()
+    assert (try s.event(Event { title: "ok", text: "", hostname: "h" })).is_err()
+    assert (try s.event(Event { title: "ok", text: "test", hostname: "h\nx" })).is_err()
+    assert (try s.service_check(ServiceCheck { name: "ready", status: .Ok, message: "|#x" })).is_err()
+    assert s.packets().is_empty()
+}

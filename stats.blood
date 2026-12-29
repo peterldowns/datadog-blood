@@ -1,0 +1,381 @@
+/// DogStatsD datagrams. Accumulate whole records in a bounded batch and let
+/// Client.flush_stats send it to the Agent, or read the datagrams directly.
+namespace datadog
+
+/// A batch belongs to one writer. It never evicts older records to make space.
+pub struct Stats {
+    priv prefix: str,
+    priv tags: str,
+    priv source: str,
+    priv max_bytes: u64,
+    priv max_packets: u64,
+    priv origin_fields: str = "",
+    priv queued: Vec<str> = [],
+}
+
+/// Start a reusable batch. Copies tagging and packet settings from the configuration.
+pub fn Stats.batch(config: Config) -> Stats fails { Error } {
+    config.validate()?
+    Stats {
+        prefix: config.namespace_prefix.clone(),
+        tags: std.text.join(config.unified_tags(), ","),
+        source: config.source.clone(),
+        max_bytes: config.max_packet_bytes,
+        max_packets: config.max_packets,
+    }
+}
+
+/// Borrow the pending datagrams in send order. A datagram can contain multiple lines.
+pub fn Stats.packets(stats: Stats) -> [str] {
+    stats.queued.view_of()
+}
+
+/// Remove up to count packets from the front, e.g. after successful sends.
+pub fn Stats.discard(mut stats: Stats, count: u64) {
+    stats.queued.drop_front(count)
+}
+
+/// Drop every pending packet and retain the batch configuration.
+pub fn Stats.clear(mut stats: Stats) {
+    stats.queued.clear()
+}
+
+priv fn Stats.enqueue(mut stats: Stats, move line: str) fails { Error } {
+    if line.len() > stats.max_bytes {
+        fail .Invalid { detail: "DogStatsD record exceeds max_packet_bytes" }
+    }
+    let n = stats.queued.len()
+    if n > 0 && stats.queued[n - 1].len() + 1 + line.len() <= stats.max_bytes {
+        stats.queued[n - 1].push("\n")
+        stats.queued[n - 1].push(line)
+        return
+    }
+    if n >= stats.max_packets { fail .Full }
+    stats.queued.push(move line)
+}
+
+// Optional metadata cannot add a new field or record.
+priv const DOGSTATSD_BAD_FIELD: std.bytes.ByteSet = std.bytes.ByteSet.ascii_ctrl_or(b"|")
+
+priv fn stats_field(mut out: str, key: str, value: str) fails { Error } {
+    if value.is_empty() { return }
+    if DOGSTATSD_BAD_FIELD.contains_any(value) {
+        fail .Invalid { detail: "DogStatsD field contains a control byte or pipe" }
+    }
+    out.push(key)
+    out.push(value)
+}
+
+/// Agent tag enrichment for containerized applications (DogStatsD v1.6).
+@derive(Copy)
+pub enum Cardinality { None, Low, Orchestrator, High }
+
+/// Optional DogStatsD origin metadata. Fields are transmitted as supplied.
+/// Use a ci- container ID or in- cgroup inode on Agent 7.51 and newer.
+pub struct StatsOrigin {
+    pub container_id: str = "",
+    pub external_data: str = "",
+    pub cardinality: Option<Cardinality> = .None,
+}
+
+/// Apply origin fields to future records. Pass StatsOrigin {} to reset.
+pub fn Stats.set_origin(mut stats: Stats, origin: StatsOrigin) fails { Error } {
+    let fields = ""
+    stats_field(mut fields, "|c:", origin.container_id)?
+    stats_field(mut fields, "|e:", origin.external_data)?
+    if origin.cardinality is .Some(card) {
+        fields.push(match card {
+            .None => "|card:none",
+            .Low => "|card:low",
+            .Orchestrator => "|card:orchestrator",
+            .High => "|card:high",
+        })
+    }
+    stats.origin_fields = move fields
+}
+
+priv fn Stats.append_tags(stats: Stats, mut line: str, tags: Vec<str>) fails { Error } {
+    validate_tags(tags)?
+    if !stats.tags.is_empty() || !tags.is_empty() { line.push("|#") }
+    line.push(stats.tags)
+    for i in 0..tags.len() {
+        if i > 0 || !stats.tags.is_empty() { line.push(",") }
+        line.push(tags[i])
+    }
+    line.push(stats.origin_fields)
+}
+
+/// Numeric observations for Stats.metric and Stats.packed. Sampling excludes gauges.
+@derive(Copy)
+pub enum Metric {
+    Count(i64),
+    Histogram(f64),
+    Distribution(f64),
+    Timing(f64),
+    Gauge(f64),
+}
+
+priv fn Metric.symbol(metric: Metric) -> str {
+    match metric {
+        .Count(_) => "c",
+        .Histogram(_) => "h",
+        .Distribution(_) => "d",
+        .Timing(_) => "ms",
+        .Gauge(_) => "g",
+    }
+}
+
+priv fn Metric.append_value(metric: Metric, mut line: str) fails { Error } {
+    let value = match metric {
+        .Count(n) => {
+            line.push_i64(n)
+            return
+        },
+        .Timing(ms) => {
+            if ms < 0.0 { fail .Invalid { detail: "negative DogStatsD duration" } }
+            ms
+        },
+        .Gauge(x) => x,
+        .Histogram(x) => x,
+        .Distribution(x) => x,
+    }
+    if !value.is_finite() { fail .Invalid { detail: "non-finite DogStatsD value" } }
+    line.push_f64_shortest_compact(value)
+}
+
+priv fn Stats.header(stats: Stats, name: str) -> str fails { Error } {
+    let line = stats.prefix.clone()
+    line.push(name)
+    if name.is_empty() || line.len() > 200 || !std.text.is_ascii_alpha(line.byte(0)) {
+        fail .Invalid { detail: "expected a metric name starting with a letter, at most 200 bytes" }
+    }
+    for i in 1..line.len() {
+        let c = line.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '.' {
+            fail .Invalid { detail: "invalid DogStatsD metric name" }
+        }
+    }
+    line.push(":")
+    line
+}
+
+priv fn Stats.numeric_line(stats: Stats, name: str, metric: Metric, tags: Vec<str>, rate: f64) -> str fails { Error } {
+    let line = stats.header(name)?
+    metric.append_value(mut line)?
+    line.push("|")
+    line.push(metric.symbol())
+    if rate < 1.0 {
+        line.push("|@")
+        line.push_f64_shortest_compact(rate)
+    }
+    stats.append_tags(mut line, tags)?
+    line
+}
+
+/// Append one numeric metric at full rate.
+pub fn Stats.metric(mut stats: Stats, name: str, metric: Metric, tags: Vec<str>) fails { Error } {
+    let line = stats.numeric_line(name, metric, tags, 1.0)?
+    stats.enqueue(move line)?
+}
+
+/// Add a signed count.
+pub fn Stats.count(mut stats: Stats, name: str, value: i64, tags: Vec<str>) fails { Error } {
+    stats.metric(name, .Count(value), tags)?
+}
+
+/// Increase the counter by one.
+pub fn Stats.incr(mut stats: Stats, name: str, tags: Vec<str>) fails { Error } {
+    stats.count(name, 1, tags)?
+}
+
+/// Decrease the counter by one.
+pub fn Stats.decr(mut stats: Stats, name: str, tags: Vec<str>) fails { Error } {
+    stats.count(name, -1, tags)?
+}
+
+/// Report an absolute value.
+pub fn Stats.gauge(mut stats: Stats, name: str, value: f64, tags: Vec<str>) fails { Error } {
+    stats.metric(name, .Gauge(value), tags)?
+}
+
+/// Record a histogram sample, aggregated by the Agent.
+pub fn Stats.histogram(mut stats: Stats, name: str, value: f64, tags: Vec<str>) fails { Error } {
+    stats.metric(name, .Histogram(value), tags)?
+}
+
+/// Record a distribution sample, aggregated across hosts by Datadog.
+pub fn Stats.distribution(mut stats: Stats, name: str, value: f64, tags: Vec<str>) fails { Error } {
+    stats.metric(name, .Distribution(value), tags)?
+}
+
+/// Record a timing sample in milliseconds, including fractional milliseconds.
+pub fn Stats.timing(mut stats: Stats, name: str, ms: f64, tags: Vec<str>) fails { Error } {
+    stats.metric(name, .Timing(ms), tags)?
+}
+
+/// Record elapsed time from a previous reading of std.sys.Clock.now().
+pub fn Stats.since(mut stats: Stats, name: str, start_ns: u64, tags: Vec<str>) needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now < start_ns { fail .Invalid { detail: "timer starts in the future" } }
+    stats.timing(name, (now - start_ns).to_f64() / 1000000.0, tags)?
+}
+
+/// Record one member of a set. The Agent counts unique members per flush interval.
+pub fn Stats.set(mut stats: Stats, name: str, member: str, tags: Vec<str>) fails { Error } {
+    let line = stats.header(name)?
+    if member.is_empty() { fail .Invalid { detail: "empty DogStatsD set member" } }
+    stats_field(mut line, "", member)?
+    line.push("|s")
+    stats.append_tags(mut line, tags)?
+    stats.enqueue(move line)?
+}
+
+/// Randomly retain each count, histogram, distribution or timing with probability rate.
+/// Return true when queued. The Agent receives the same rate to scale the observation.
+/// A zero rate always drops and a rate of one always keeps, without reading randomness.
+pub fn Stats.sampled(mut stats: Stats, name: str, metric: Metric, tags: Vec<str>, rate: f64) -> bool
+    needs { std.sys.Random } fails { Error } {
+    if metric is .Gauge(_) || !rate.is_finite() || rate < 0.0 || rate > 1.0 {
+        fail .Invalid { detail: "sampling requires a non-gauge metric and a rate in [0, 1]" }
+    }
+    let line = stats.numeric_line(name, metric, tags, rate)?
+    if rate == 0.0 { return false }
+    if rate < 1.0 {
+        // Use a 53-bit uniform draw so the threshold is compared in [0, 1).
+        let range: std.rand.Bound = 9007199254740992
+        let draw = std.rand.below(range) catch {
+            std.os.Errno { .. } => fail .Transport { detail: "cannot sample DogStatsD metric" },
+        }
+        if draw.to_f64() / range.to_f64() >= rate { return false }
+    }
+    stats.enqueue(move line)?
+    true
+}
+
+/// Pack observations of a single kind into one DogStatsD v1.1 record. The record
+/// must fit in a packet. A mixed or empty group fails without queuing any values.
+pub fn Stats.packed(mut stats: Stats, name: str, values: Vec<Metric>, tags: Vec<str>) fails { Error } {
+    if values.is_empty() { fail .Invalid { detail: "empty DogStatsD value pack" } }
+    let symbol = values[0].symbol()
+    let line = stats.header(name)?
+    for i in 0..values.len() {
+        if values[i].symbol() != symbol { fail .Invalid { detail: "mixed DogStatsD metric types" } }
+        if i > 0 { line.push(":") }
+        values[i].append_value(mut line)?
+        if line.len() > stats.max_bytes { fail .Invalid { detail: "DogStatsD value pack too large" } }
+    }
+    line.push("|")
+    line.push(symbol)
+    stats.append_tags(mut line, tags)?
+    stats.enqueue(move line)?
+}
+
+priv fn Stats.timestamped(mut stats: Stats, name: str, metric: Metric, tags: Vec<str>, unix_seconds: u64) fails { Error } {
+    if unix_seconds == 0 || unix_seconds > 9223372036854775807 {
+        fail .Invalid { detail: "expected a positive Unix timestamp" }
+    }
+    let line = stats.numeric_line(name, metric, tags, 1.0)?
+    line.push("|T$unix_seconds")
+    stats.enqueue(move line)?
+}
+
+/// Send a pre-aggregated count with a past Unix timestamp in seconds (DogStatsD v1.3).
+pub fn Stats.count_at(mut stats: Stats, name: str, value: i64, tags: Vec<str>, unix_seconds: u64) fails { Error } {
+    stats.timestamped(name, .Count(value), tags, unix_seconds)?
+}
+
+/// Send a pre-aggregated gauge with a past Unix timestamp in seconds (DogStatsD v1.3).
+pub fn Stats.gauge_at(mut stats: Stats, name: str, value: f64, tags: Vec<str>, unix_seconds: u64) fails { Error } {
+    stats.timestamped(name, .Gauge(value), tags, unix_seconds)?
+}
+
+/// Priority for a DogStatsD event in the event stream.
+@derive(Copy)
+pub enum EventPriority { Normal, Low }
+
+/// Severity reported to Datadog.
+@derive(Copy)
+pub enum AlertType { Info, Success, Warning, Error }
+
+/// The source comes from Config.source. A zero timestamp asks the Agent to set it.
+pub struct Event {
+    pub title: str,
+    pub text: str,
+    pub timestamp: u64 = 0,
+    pub hostname: str = "",
+    pub aggregation_key: str = "",
+    pub priority: EventPriority = .Normal,
+    pub alert_type: AlertType = .Info,
+    pub tags: Vec<str> = [],
+}
+
+priv fn stats_metadata(mut line: str, timestamp: u64, hostname: str) fails { Error } {
+    if timestamp > 9223372036854775807 { fail .Invalid { detail: "timestamp out of range" } }
+    if timestamp > 0 { line.push("|d:$timestamp") }
+    stats_field(mut line, "|h:", hostname)?
+}
+
+priv fn stats_escape(text: str) -> str fails { Error } {
+    if text.contains("\0") { fail .Invalid { detail: "unexpected NUL in DogStatsD text" } }
+    text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
+}
+
+/// Queue an event. The title and text sizes count UTF-8 bytes after newline escaping.
+pub fn Stats.event(mut stats: Stats, event: Event) fails { Error } {
+    if event.title.is_empty() || event.text.is_empty() {
+        fail .Invalid { detail: "expected an event title and text" }
+    }
+    let title = stats_escape(event.title)?
+    let body = stats_escape(event.text)?
+    let line = "_e{${title.len()},${body.len()}}:$title|$body"
+    stats_metadata(mut line, event.timestamp, event.hostname)?
+    stats_field(mut line, "|k:", event.aggregation_key)?
+    line.push(match event.priority {
+        .Normal => "|p:normal",
+        .Low => "|p:low",
+    })
+    stats_field(mut line, "|s:", stats.source)?
+    line.push(match event.alert_type {
+        .Info => "|t:info",
+        .Success => "|t:success",
+        .Warning => "|t:warning",
+        .Error => "|t:error",
+    })
+    stats.append_tags(mut line, event.tags)?
+    if line.len() > 8192 { fail .Invalid { detail: "DogStatsD event exceeds 8 KiB" } }
+    stats.enqueue(move line)?
+}
+
+/// Status sent in a DogStatsD service check.
+@derive(Copy)
+pub enum CheckStatus { Ok, Warning, Critical, Unknown }
+
+/// A service health report. A zero timestamp asks the Agent to set it.
+pub struct ServiceCheck {
+    pub name: str,
+    pub status: CheckStatus,
+    pub timestamp: u64 = 0,
+    pub hostname: str = "",
+    pub tags: Vec<str> = [],
+    pub message: str = "",
+}
+
+/// Queue one service check. The metric namespace prefix does not affect check names.
+pub fn Stats.service_check(mut stats: Stats, check: ServiceCheck) fails { Error } {
+    if check.name.is_empty() { fail .Invalid { detail: "empty DogStatsD service check name" } }
+    let line = "_sc"
+    stats_field(mut line, "|", check.name)?
+    line.push(match check.status {
+        .Ok => "|0",
+        .Warning => "|1",
+        .Critical => "|2",
+        .Unknown => "|3",
+    })
+    stats_metadata(mut line, check.timestamp, check.hostname)?
+    stats.append_tags(mut line, check.tags)?
+    if !check.message.is_empty() {
+        let text = stats_escape(check.message)?.replace("m:", "m\\:")
+        stats_field(mut line, "|m:", text)?
+    }
+    stats.enqueue(move line)?
+}
