@@ -6,7 +6,7 @@ Send metrics, events and service checks to the Datadog Agent over UDP. The defau
 
 This example uses a dedicated service, environment and source. In a running application, keep the client and reuse a batch per worker.
 
-```rust
+```blood
 pub fn main() fails { datadog.Error } {
     provide { std.sys.Host } {
         let client = datadog.Client.start(datadog.Config {
@@ -54,7 +54,7 @@ Metric names include the literal `namespace_prefix`. Include a trailing period i
 
 ### Sample or pack observations
 
-```rust
+```blood
 let kept = stats.sampled("requests", .Count(1), ["route:cart"], 0.25)?
 stats.packed("latency", [.Timing(1.25), .Timing(2.5), .Timing(3.0)], [])?
 ```
@@ -69,7 +69,7 @@ Events require a nonempty title and text and take their source from `Config.sour
 
 ### Container metadata
 
-```rust
+```blood
 stats.set_origin(datadog.StatsOrigin {
     container_id: "in-12345",
     cardinality: .Some(.Low),

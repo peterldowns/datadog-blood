@@ -1,0 +1,55 @@
+/// A synthetic request and a downstream worker. All destinations are loopback only.
+namespace example
+
+priv fn port(key: str, fallback: u16) -> u16 needs { std.sys.Env } fails { datadog.Error } {
+    let .Some(value) = std.sys.Env.var(key) else { return fallback }
+    let n = std.num.parse_u64(value) ?? 0
+    if n == 0 || n > 65535 { fail datadog.Error.Invalid { detail: "invalid $key" } }
+    n.to_u16()
+}
+
+pub fn main() fails { datadog.Error } {
+    provide { std.sys.Host } {
+        let client = datadog.Client.start(datadog.Config {
+            service: "bloodlang-sdk-smoke",
+            env: "bloodlang-sdk-sandbox",
+            source: "bloodlang-sdk-smoke",
+            version: "0.1.0",
+            tags: ["synthetic:true"],
+            namespace_prefix: "bloodlang_sdk_smoke.",
+            trace_port: port("DD_TRACE_AGENT_PORT", 8126)?,
+            stats_port: port("DD_DOGSTATSD_PORT", 8125)?,
+        })?
+
+        let stats = client.stats()?
+        let started = std.sys.Clock.now()
+        let trace = client.trace("http.request")?
+        trace.http(0, "GET", "/basket", 200)?
+        let db = trace.child(0, "postgres.query")?
+        trace.sql(db, "postgresql", "SELECT count(*) FROM basket")?
+        trace.metric(db, "db.row_count", 1.0)?
+        trace.finish(db)?
+        trace.event(0, "basket.loaded")?
+        client.log(.Info, "Synthetic basket read", [.Int("rows", 1)], .Some(trace.context()?))?
+
+        let rpc = trace.child(0, "http.client")?
+        let headers = trace.context(rpc)?.inject()
+        let worker = client.incoming("worker.request", headers)?
+        worker.http(0, "POST", "/total", 200)?
+        worker.link(0, trace.context(db)?)?
+        worker.finish()?
+        trace.http(rpc, "POST", "/total", 200, false)?
+        trace.finish(rpc)?
+        trace.finish()?
+
+        stats.incr("requests", ["route:basket"])?
+        stats.since("request_ms", started, [])?
+        stats.runtime(datadog.Runtime.snapshot())?
+        stats.service_check(datadog.ServiceCheck { name: "bloodlang_sdk_smoke.ready", status: .Ok })?
+        stats.event(datadog.Event { title: "Blood SDK smoke", text: "Synthetic basket read", alert_type: .Success })?
+        client.flush_stats(mut stats)?
+
+        let batch: Vec<datadog.Trace> = [move trace, move worker]
+        client.flush_traces(mut batch)?
+    }
+}
