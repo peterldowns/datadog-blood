@@ -1,0 +1,182 @@
+/// Datadog Trace Agent v0.4. The outer array contains traces, each an array of span maps.
+namespace datadog
+
+/// Encode a complete trace, including the outer one-element batch envelope.
+pub fn Trace.payload(t: Trace) -> Vec<u8> fails { Error } {
+    let out = msgpack.Writer.new()
+    out.write_array_len(1)
+    write_trace(mut out, t)?
+    out.finish()
+}
+
+/// Encode a nonempty batch. All local spans in every trace must be finished.
+pub fn trace_payload(traces: [Trace]) -> Vec<u8> fails { Error } {
+    if traces.len() == 0 || traces.len() > std.u32.MAX.to_u64() {
+        fail .Invalid { detail: "invalid trace count" }
+    }
+    let out = msgpack.Writer.new()
+    out.write_array_len(traces.len().to_u32())
+    for trace in traces { write_trace(mut out, trace)? }
+    out.finish()
+}
+
+priv fn write_trace(mut out: msgpack.Writer, trace: Trace) fails { Error } {
+    out.write_array_len(trace.len().to_u32())
+    for i in 0..trace.len() {
+        if !trace.spans[i].finished { fail .Invalid { detail: "span $i is still open" } }
+        write_span(mut out, trace.root, trace.spans[i], i == 0) catch {
+            msgpack.Error { .. } => fail .Invalid { detail: "span exceeds MessagePack limits" }
+        }
+    }
+}
+
+priv fn write_span(mut out: msgpack.Writer, context: Context, span: Span, root: bool) fails { msgpack.Error } {
+    let fields: u32 = 12
+    if !span.links.is_empty() { fields += 1 }
+    if !span.events.is_empty() { fields += 1 }
+    out.write_map_len(fields)
+    out.write_str("trace_id")?
+    out.write_uint64(context.trace_id)
+    out.write_str("span_id")?
+    out.write_uint64(span.span_id)
+    out.write_str("parent_id")?
+    out.write_uint64(span.parent_id)
+    out.write_str("name")?
+    out.write_str(span.name)?
+    out.write_str("resource")?
+    out.write_str(span.resource)?
+    out.write_str("service")?
+    out.write_str(span.service)?
+    out.write_str("type")?
+    out.write_str(span.span_type)?
+    out.write_str("start")?
+    out.write_int64(span.start_ns)
+    out.write_str("duration")?
+    out.write_int64(span.duration_ns.to_i64())
+    out.write_str("error")?
+    out.write_int32(if span.failed { 1 } else { 0 })
+    out.write_str("meta")?
+    if root {
+        let tags = span.meta.clone()
+        context.trace_tags.for_each { key, value =>
+            if propagatable_tag(key, value) { tags.insert(key.clone(), value.clone()) }
+        }
+        if context.trace_high != 0 { tags.insert("_dd.p.tid", std.text.fmt_hex_u64(context.trace_high, 16)) }
+        if !context.origin.is_empty() { tags.insert("_dd.origin", context.origin.clone()) }
+        if !context.last_parent.is_empty() { tags.insert("_dd.parent_id", context.last_parent.clone()) }
+        write_string_map(mut out, tags)?
+    } else {
+        write_string_map(mut out, span.meta)?
+    }
+    out.write_str("metrics")?
+    let size = span.metrics.len().to_u32()
+    out.write_map_len(if root { size + 1 } else { size })
+    if root {
+        out.write_str("_sampling_priority_v1")?
+        out.write_f64(context.priority.to_f64())
+    }
+    span.metrics.for_each { key, value =>
+        out.write_str(key)?
+        out.write_f64(value)
+    }
+    if !span.links.is_empty() {
+        out.write_str("span_links")?
+        out.write_array_len(span.links.len().to_u32())
+        for link in span.links { write_link(mut out, link)? }
+    }
+    if !span.events.is_empty() {
+        out.write_str("span_events")?
+        out.write_array_len(span.events.len().to_u32())
+        for event in span.events { write_event(mut out, event)? }
+    }
+}
+
+priv fn write_string_map(mut out: msgpack.Writer, fields: Map<str, str>) fails { msgpack.Error } {
+    out.write_map_len(fields.len().to_u32())
+    fields.for_each { key, value =>
+        out.write_str(key)?
+        out.write_str(value)?
+    }
+}
+
+priv fn write_link(mut out: msgpack.Writer, link: SpanLink) fails { msgpack.Error } {
+    out.write_map_len(6)
+    out.write_str("trace_id")?
+    out.write_uint64(link.trace_id)
+    out.write_str("trace_id_high")?
+    out.write_uint64(link.trace_high)
+    out.write_str("span_id")?
+    out.write_uint64(link.span_id)
+    out.write_str("flags")?
+    out.write_uint32(link.flags)
+    out.write_str("tracestate")?
+    out.write_str(link.tracestate)?
+    out.write_str("attributes")?
+    write_string_map(mut out, link.attributes)?
+}
+
+priv fn write_event(mut out: msgpack.Writer, event: SpanEvent) fails { msgpack.Error } {
+    out.write_map_len(3)
+    out.write_str("name")?
+    out.write_str(event.name)?
+    out.write_str("time_unix_nano")?
+    out.write_uint64(event.time_ns)
+    out.write_str("attributes")?
+    out.write_map_len(event.attributes.len().to_u32())
+    event.attributes.for_each { key, value =>
+        out.write_str(key)?
+        write_event_field(mut out, value)?
+    }
+}
+
+// SpanEventAttribute is a tagged union on the wire, including for array elements.
+priv fn write_event_type(mut out: msgpack.Writer, kind: i32, name: str) fails { msgpack.Error } {
+    out.write_map_len(2)
+    out.write_str("type")?
+    out.write_int32(kind)
+    out.write_str(name)?
+}
+
+priv fn write_event_array(mut out: msgpack.Writer, count: u64) fails { msgpack.Error } {
+    write_event_type(mut out, 4, "array_value")?
+    out.write_map_len(1)
+    out.write_str("values")?
+    out.write_array_len(count.to_u32())
+}
+
+priv fn write_event_field(mut out: msgpack.Writer, field: EventValue) fails { msgpack.Error } {
+    match field {
+        .Text(x) => {
+            write_event_type(mut out, 0, "string_value")?
+            out.write_str(x)?
+        }
+        .Bool(x) => {
+            write_event_type(mut out, 1, "bool_value")?
+            out.write_bool(x)
+        }
+        .Int(x) => {
+            write_event_type(mut out, 2, "int_value")?
+            out.write_int64(x)
+        }
+        .Float(x) => {
+            write_event_type(mut out, 3, "double_value")?
+            out.write_f64(x)
+        }
+        .Strings(xs) => {
+            write_event_array(mut out, xs.len())?
+            for x in xs { write_event_field(mut out, .Text(x.clone()))? }
+        }
+        .Bools(xs) => {
+            write_event_array(mut out, xs.len())?
+            for x in xs { write_event_field(mut out, .Bool(x))? }
+        }
+        .Ints(xs) => {
+            write_event_array(mut out, xs.len())?
+            for x in xs { write_event_field(mut out, .Int(x))? }
+        }
+        .Floats(xs) => {
+            write_event_array(mut out, xs.len())?
+            for x in xs { write_event_field(mut out, .Float(x))? }
+        }
+    }
+}

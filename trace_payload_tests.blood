@@ -1,0 +1,143 @@
+namespace datadog
+
+test "v0.4 MessagePack preserves uint64 IDs, root decision, propagated tags and nested operations" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let config = Config {
+            service: "worker",
+            env: "blood-test",
+            source: "blood-test",
+            version: "2",
+            tags: ["customer:internal:qa", "nightly"],
+        }
+        let parent = Context {
+            trace_id: std.u64.MAX,
+            trace_high: 0x0011223344556677,
+            span_id: 0x8000000000000000,
+            origin: "synthetics",
+            priority: 2,
+            last_parent: "0000000000000001",
+        }
+        parent.trace_tags.insert("_dd.p.dm", "-4")
+        parent.baggage.insert("session", "anonymous")
+        let t = Trace.resume(config, "request", parent)?
+        t.http(0, "GET", "/orders", 503)?
+        let child = t.child(0, "load")?
+        assert t.context(child)?.baggage.get("session")? == "anonymous"
+        t.error(child, "Timeout", "read timed out", "frame")?
+        t.metric(child, "rows", 5.5)?
+        t.finish_timed(child, 1700000000000000005, 25)?
+        t.finish_timed(0, 1700000000000000000, 40)?
+        let bytes = t.payload()?
+        let doc = msgpack.Doc.decode(bytes)?
+        assert doc.len(doc.root()) == 1
+        let trace = doc.at(doc.root(), 0).get()?
+        assert doc.len(trace) == 2
+        let root = doc.at(trace, 0).get()?
+        let nested = doc.at(trace, 1).get()?
+        assert doc.as_uint64(doc.get(root, "trace_id").get()?).get()? == std.u64.MAX
+        assert doc.as_uint64(doc.get(root, "parent_id").get()?).get()? == parent.span_id
+        assert doc.as_uint64(doc.get(nested, "parent_id").get()?).get()? == t.context()?.span_id
+        assert doc.as_uint64(doc.get(nested, "span_id").get()?).get()? == t.context(child)?.span_id
+        assert doc.as_int64(doc.get(root, "start").get()?).get()? == 1700000000000000000
+        assert doc.as_int64(doc.get(root, "duration").get()?).get()? == 40
+        assert doc.as_int64(doc.get(root, "error").get()?).get()? == 1
+        assert doc.as_str(doc.get(root, "name").get()?).get()? == "request"
+        assert doc.as_str(doc.get(root, "resource").get()?).get()? == "GET /orders"
+        assert doc.as_str(doc.get(root, "service").get()?).get()? == "worker"
+        assert doc.as_str(doc.get(root, "type").get()?).get()? == "web"
+        let meta = doc.get(root, "meta").get()?
+        assert doc.as_str(doc.get(meta, "_dd.p.tid").get()?).get()? == "0011223344556677"
+        assert doc.as_str(doc.get(meta, "_dd.p.dm").get()?).get()? == "-4"
+        assert doc.as_str(doc.get(meta, "_dd.origin").get()?).get()? == "synthetics"
+        assert doc.as_str(doc.get(meta, "_dd.parent_id").get()?).get()? == "0000000000000001"
+        assert doc.as_str(doc.get(meta, "source").get()?).get()? == "blood-test"
+        assert doc.as_str(doc.get(meta, "customer").get()?).get()? == "internal:qa"
+        assert doc.as_str(doc.get(meta, "nightly").get()?).get()? == ""
+        assert doc.get(meta, "session").is_none()
+        let child_meta = doc.get(nested, "meta").get()?
+        assert doc.as_str(doc.get(child_meta, "error.msg").get()?).get()? == "read timed out"
+        assert doc.as_str(doc.get(child_meta, "env").get()?).get()? == "blood-test"
+        assert doc.as_str(doc.get(child_meta, "version").get()?).get()? == "2"
+        assert doc.get(child_meta, "_dd.p.tid").is_none()
+        let metrics = doc.get(root, "metrics").get()?
+        assert doc.as_f64(doc.get(metrics, "_sampling_priority_v1").get()?).get()? == 2.0
+        let child_metrics = doc.get(nested, "metrics").get()?
+        assert doc.as_f64(doc.get(child_metrics, "rows").get()?).get()? == 5.5
+        assert doc.get(child_metrics, "_sampling_priority_v1").is_none()
+    }
+}
+
+test "native span events and links carry typed values, array contents and W3C flags" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let t = Trace.start(Config {}, "task")?
+        let fields: Map<str, EventValue> = Map.new()
+        fields.insert("text", .Text("🩸"))
+        fields.insert("ok", .Bool(false))
+        fields.insert("value", .Int(-32))
+        fields.insert("weight", .Float(1.25))
+        fields.insert("ids", .Ints([3, -9]))
+        fields.insert("labels", .Strings(["x"]))
+        fields.insert("accepted", .Bools([true]))
+        fields.insert("cost", .Floats([0.125]))
+        t.event_at(0, "work", 1700000000000000000, fields)?
+        let attrs: Map<str, str> = Map.new()
+        attrs.insert("role", "input")
+        t.event(0, "finished", attrs)?
+        t.link(0, Context { trace_high: 1, trace_id: 2, span_id: 3, priority: 1 }, attrs)?
+        t.finish()?
+        let bytes = t.payload()?
+        let d = msgpack.Doc.decode(bytes)?
+        let first = d.at(d.at(d.root(), 0).get()?, 0).get()?
+        let link = d.at(d.get(first, "span_links").get()?, 0).get()?
+        assert d.as_uint64(d.get(link, "flags").get()?).get()? == 0x80000001
+        assert d.as_uint64(d.get(link, "trace_id_high").get()?).get()? == 1
+        assert d.as_uint64(d.get(link, "trace_id").get()?).get()? == 2
+        assert d.as_uint64(d.get(link, "span_id").get()?).get()? == 3
+        let links = d.get(link, "attributes").get()?
+        assert d.as_str(d.get(links, "role").get()?).get()? == "input"
+        let events = d.get(first, "span_events").get()?
+        assert d.len(events) == 2
+        let event = d.at(events, 0).get()?
+        assert d.as_str(d.get(event, "name").get()?).get()? == "work"
+        assert d.as_uint64(d.get(event, "time_unix_nano").get()?).get()? == 1700000000000000000
+        let attr = d.get(event, "attributes").get()?
+        let tag = d.get(attr, "text").get()?
+        assert d.as_str(d.get(tag, "string_value").get()?).get()? == "🩸"
+        let ok = d.get(attr, "ok").get()?
+        assert !d.as_bool(d.get(ok, "bool_value").get()?).get()?
+        let value = d.get(attr, "value").get()?
+        assert d.as_int64(d.get(value, "int_value").get()?).get()? == -32
+        let weight = d.get(attr, "weight").get()?
+        assert d.as_f64(d.get(weight, "double_value").get()?).get()? == 1.25
+        let ids = d.get(attr, "ids").get()?
+        assert d.as_int64(d.get(ids, "type").get()?).get()? == 4
+        let array = d.get(ids, "array_value").get()?
+        let values = d.get(array, "values").get()?
+        let second = d.at(values, 1).get()?
+        assert d.as_int64(d.get(second, "int_value").get()?).get()? == -9
+    }
+}
+
+test "batch encoding separates traces and leaves rejected traces available for Agent stats" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let empty: Vec<Trace> = []
+        assert (try trace_payload(empty)).is_err()
+        let a = Trace.start(Config { sample_rate: 0.0 }, "a")?
+        let b = Trace.resume(Config {}, "b", Context { trace_id: 99, span_id: 42 })?
+        a.finish()?
+        let open: Vec<Trace> = [a.clone(), b.clone()]
+        assert (try trace_payload(open)).is_err()
+        b.finish()?
+        let batch: Vec<Trace> = [move a, move b]
+        let bytes = trace_payload(batch)?
+        let d = msgpack.Doc.decode(bytes)?
+        assert d.len(d.root()) == 2
+        let one = d.at(d.at(d.root(), 0).get()?, 0).get()?
+        let two = d.at(d.at(d.root(), 1).get()?, 0).get()?
+        assert d.as_str(d.get(one, "name").get()?).get()? == "a"
+        assert d.as_str(d.get(two, "name").get()?).get()? == "b"
+        let metrics = d.get(one, "metrics").get()?
+        assert d.as_f64(d.get(metrics, "_sampling_priority_v1").get()?).get()? == -1.0
+        assert d.as_f64(d.get(metrics, "_dd.rule_psr").get()?).get()? == 0.0
+    }
+}

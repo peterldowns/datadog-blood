@@ -1,0 +1,124 @@
+namespace datadog
+
+test "nested spans use distinct IDs with stable parents and monotonic elapsed time" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1700000000000000000 })
+        let t = Trace.start(Config { service: "api" }, "request")?
+        t.service(0, "other")?
+        let a = t.child(0, "a")?
+        let b = t.child(a, "b")?
+        let c = t.child(0, "c")?
+        assert t.len() == 4
+        let root = t.context()?
+        assert root.trace_high == 0x6553f10000000000
+        assert root.trace_id == root.span_id && root.trace_id > 0
+        assert t.context(a)?.trace_id == root.trace_id
+        assert t.context(a)?.span_id != root.span_id
+        assert t.span(a)?.parent_id == root.span_id
+        assert t.span(b)?.parent_id == t.context(a)?.span_id
+        assert t.span(c)?.service == "other"
+        assert t.span(c)?.span_id != t.span(b)?.span_id
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 2500000 })
+        t.finish(b)?
+        assert t.span(b)?.duration_ns == 2500000
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 500000 })
+        t.finish(a)?
+        t.finish()?
+        assert t.span()?.duration_ns == 3000000
+        assert (try t.payload()).is_err()
+        t.finish(c)?
+        let _ = t.payload()?
+    }
+}
+
+test "closed spans, invalid handles and bounds produce explicit errors" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let t = Trace.start(Config { max_spans: 2 }, "root")?
+        assert (try t.child(0, "")).is_err()
+        assert (try t.child(20, "x")).is_err()
+        assert (try t.finish(15)).is_err()
+        assert (try t.context(2)).is_err()
+        assert (try t.tag(0, "_dd.p.tid", "0000")).is_err()
+        assert (try t.metric(0, "_sampling_priority_v1", 20.0)).is_err()
+        assert (try t.metric(0, "x", std.f64.NAN)).is_err()
+        let i = t.child(0, "child")?
+        assert (try t.child(i, "grandchild")) is .Err(.Full)
+        assert (try t.finish_timed(i, -1, 0)).is_err()
+        assert (try t.finish_timed(i, std.i64.MAX, 1)).is_err()
+        t.finish_timed(i, 123, 45)?
+        assert t.span(i)?.start_ns == 123 && t.span(i)?.duration_ns == 45
+        assert (try t.finish(i)) is .Err(.Closed)
+        assert (try t.tag(i, "x", "y")) is .Err(.Closed)
+        assert (try t.child(i, "x")) is .Err(.Closed)
+        assert (try t.event(i, "late")) is .Err(.Closed)
+        t.finish()?
+        assert (try t.keep()) is .Err(.Closed)
+        assert (try Trace.start(Config {}, " ")).is_err()
+        assert (try Trace.start(Config { max_spans: 0 }, "root")).is_err()
+        assert (try Trace.resume(Config {}, "bad", Context { trace_id: 0, span_id: 0 })).is_err()
+    }
+}
+
+test "sampling uses the Datadog hash and explicit decisions propagate to descendants" {
+    assert sampled_at(1, 0.1)
+    assert !sampled_at(2, 0.1)
+    assert sampled_at(17, 0.1)
+    assert !sampled_at(std.u64.MAX, 0.0)
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dropped = Trace.start(Config { sample_rate: 0.0 }, "drop")?
+        assert dropped.priority() == -1 && dropped.context()?.trace_tags.lookup("_dd.p.dm").is_none()
+        let i = dropped.child(0, "child")?
+        dropped.keep()?
+        assert dropped.context(i)?.priority == 2
+        assert dropped.context(i)?.trace_tags.get("_dd.p.dm")? == "-4"
+        dropped.keep(false)?
+        assert dropped.context(i)?.priority == -1
+        let accepted = Trace.start(Config {}, "accept")?
+        assert accepted.priority() == 1
+        let remote = Trace.resume(Config { sample_rate: 0.0 }, "remote", accepted.context()?)?
+        assert remote.priority() == 1
+        assert remote.context()?.span_id != accepted.context()?.span_id
+    }
+}
+
+test "HTTP classification, SQL resources, typed tag replacements and failure metadata" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let t = Trace.start(Config {}, "request")?
+        t.http(0, "GET", "/orders/:id", 404)?
+        assert !t.span()?.failed
+        assert t.span()?.resource == "GET /orders/:id"
+        let http_span = t.child(0, "client")?
+        t.http(http_span, "POST", "/cart", 400, false)?
+        assert t.span(http_span)?.failed
+        let sql = t.child(0, "query")?
+        t.sql(sql, "postgresql", "SELECT * FROM cart WHERE id = ?")?
+        t.tag(sql, "rows", "unknown")?
+        t.metric(sql, "rows", 3.0)?
+        assert t.span(sql)?.metrics.get("rows")? == 3.0 && !t.span(sql)?.meta.contains("rows")
+        t.tag(sql, "rows", "n/a")?
+        assert !t.span(sql)?.metrics.contains("rows")
+        t.error(sql, "Timeout", "timed out", "frame")?
+        assert t.span(sql)?.failed && t.span(sql)?.meta.get("error.stack")? == "frame"
+        t.error(sql, "RetryError", "exhausted")?
+        assert !t.span(sql)?.meta.contains("error.stack")
+        assert t.span(sql)?.span_type == "sql"
+        assert t.span(sql)?.meta.get("db.system")? == "postgresql"
+    }
+}
+
+test "events and links validate fields and bound growth" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let t = Trace.start(Config {}, "worker")?
+        let fields: Map<str, EventValue> = Map.new()
+        fields.insert("bad", .Floats([0.1, std.f64.NAN]))
+        assert (try t.event_at(0, "bad", 1, fields)).is_err()
+        assert (try t.event_at(0, "bad", -1)).is_err()
+        assert (try t.link(0, Context { trace_id: 1, span_id: 0 })).is_err()
+        for _ in 0..128 {
+            t.event(0, "wait")?
+            t.link(0, Context { trace_id: 2, span_id: 3 })?
+        }
+        assert (try t.event(0, "full")) is .Err(.Full)
+        assert (try t.link(0, Context { trace_id: 2, span_id: 3 })) is .Err(.Full)
+    }
+}

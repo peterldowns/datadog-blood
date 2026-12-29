@@ -1,0 +1,135 @@
+namespace datadog
+
+/// An operation recorded by a Trace. Use Trace.span() for a read-only snapshot.
+pub struct Span {
+    pub name: str,
+    pub service: str,
+    pub resource: str,
+    pub span_type: str = "",
+    pub span_id: u64,
+    pub parent_id: u64,
+    pub start_ns: i64,
+    pub duration_ns: u64 = 0,
+    pub finished: bool = false,
+    pub failed: bool = false,
+    pub meta: Map<str, str> = Map.new(),
+    pub metrics: Map<str, f64> = Map.new(),
+    priv tick: u64,
+    priv events: Vec<SpanEvent> = [],
+    priv links: Vec<SpanLink> = [],
+}
+
+priv fn check_span_name(name: str) fails { Error } {
+    if name.trim().is_empty() { fail .Invalid { detail: "empty operation name" } }
+}
+
+priv fn span_defaults(config: Config) -> Map<str, str> {
+    let tags: Map<str, str> = Map.new()
+    for tag in config.tags {
+        let separator = tag.find(":") ?? tag.len()
+        let value = if separator < tag.len() { tag[separator + 1..].clone() } else { "" }
+        tags.insert(tag[..separator].clone(), move value)
+    }
+    if !config.env.is_empty() { tags.insert("env", config.env.clone()) }
+    if !config.version.is_empty() { tags.insert("version", config.version.clone()) }
+    tags.insert("source", config.source.clone())
+    tags.insert("language", "blood")
+    move tags
+}
+
+priv fn new_span(name: str, service: str, id: u64, parent: u64, start: i64, defaults: Map<str, str>) -> Span needs { std.sys.Clock } {
+    Span {
+        name: name.clone(),
+        service: service.clone(),
+        resource: name.clone(),
+        span_id: id,
+        parent_id: parent,
+        start_ns: start,
+        tick: std.sys.Clock.now(),
+        meta: defaults.clone(),
+    }
+}
+
+/// Snapshot a local span for inspection. Changing the copy does not affect the trace.
+pub fn Trace.span(t: Trace, index: u64 = 0) -> Span fails { Error } {
+    require_span_index(t, index)?
+    t.spans[index].clone()
+}
+
+/// Override the resource label. Prefer a low-cardinality template such as "GET /orders/:id".
+pub fn Trace.resource(mut t: Trace, index: u64, value: str) fails { Error } {
+    require_span_open(t, index)?
+    if value.is_empty() { fail .Invalid { detail: "empty span resource" } }
+    t.spans[index].resource = value.clone()
+}
+
+/// Set the wire type, such as "web", "http", "sql", "cache", "worker" or "custom".
+pub fn Trace.span_type(mut t: Trace, index: u64, value: str) fails { Error } {
+    require_span_open(t, index)?
+    t.spans[index].span_type = value.clone()
+}
+
+/// Change the service name. Future children inherit the new value.
+pub fn Trace.service(mut t: Trace, index: u64, value: str) fails { Error } {
+    require_span_open(t, index)?
+    if value.trim().is_empty() { fail .Invalid { detail: "empty span service" } }
+    t.spans[index].service = value.clone()
+}
+
+priv fn check_span_key(key: str) fails { Error } {
+    if key.is_empty() || key.starts_with("_dd.") || key == "_sampling_priority_v1" {
+        fail .Invalid { detail: "empty or reserved span tag" }
+    }
+}
+
+/// Set a string attribute. Replaces a numeric attribute of the same name.
+pub fn Trace.tag(mut t: Trace, index: u64, key: str, value: str) fails { Error } {
+    require_span_open(t, index)?
+    check_span_key(key)?
+    let _ = t.spans[index].metrics.remove(key)
+    t.spans[index].meta.insert(key.clone(), value.clone())
+}
+
+/// Set a finite numeric attribute. Span metrics are separate from DogStatsD metrics.
+pub fn Trace.metric(mut t: Trace, index: u64, key: str, value: f64) fails { Error } {
+    require_span_open(t, index)?
+    check_span_key(key)?
+    if !value.is_finite() { fail .Invalid { detail: "nonfinite span metric" } }
+    let _ = t.spans[index].meta.remove(key)
+    t.spans[index].metrics.insert(key.clone(), value)
+}
+
+/// Mark a span failed with Datadog error fields. Pass an already redacted stack if available.
+pub fn Trace.error(mut t: Trace, index: u64, kind: str, message: str, stack: str = "") fails { Error } {
+    require_span_open(t, index)?
+    t.spans[index].failed = true
+    t.tag(index, "error.type", kind)?
+    t.tag(index, "error.msg", message)?
+    if stack.is_empty() {
+        let _ = t.spans[index].meta.remove("error.stack")
+    } else {
+        t.tag(index, "error.stack", stack)?
+    }
+}
+
+/// Apply HTTP conventions. Server 5xx and client 4xx/5xx responses count as errors.
+pub fn Trace.http(mut t: Trace, index: u64, method: str, route: str, status: u64, server: bool = true) fails { Error } {
+    if status < 100 || status > 599 || method.is_empty() || route.is_empty() {
+        fail .Invalid { detail: "expected HTTP method, route and status in 100..599" }
+    }
+    t.resource(index, "$method $route")?
+    t.span_type(index, if server { "web" } else { "http" })?
+    t.tag(index, "span.kind", if server { "server" } else { "client" })?
+    t.tag(index, "http.method", method)?
+    t.tag(index, "http.route", route)?
+    t.tag(index, "http.status_code", "$status")?
+    if status >= 500 || (!server && status >= 400) { t.spans[index].failed = true }
+}
+
+/// Apply database client conventions. Supply a parameterized query with no user values.
+pub fn Trace.sql(mut t: Trace, index: u64, system: str, statement: str) fails { Error } {
+    t.resource(index, statement)?
+    t.span_type(index, "sql")?
+    t.tag(index, "span.kind", "client")?
+    t.tag(index, "db.system", system)?
+}

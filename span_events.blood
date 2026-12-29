@@ -1,0 +1,75 @@
+namespace datadog
+
+/// A native typed Datadog span event attribute. Arrays must be homogeneous.
+pub enum EventValue {
+    Text(str),
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Strings(Vec<str>),
+    Bools(Vec<bool>),
+    Ints(Vec<i64>),
+    Floats(Vec<f64>),
+}
+
+priv struct SpanEvent {
+    priv name: str,
+    priv time_ns: u64,
+    priv attributes: Map<str, EventValue>,
+}
+
+priv struct SpanLink {
+    priv trace_id: u64,
+    priv trace_high: u64,
+    priv span_id: u64,
+    priv tracestate: str,
+    priv flags: u32,
+    priv attributes: Map<str, str>,
+}
+
+/// Record a timestamped event with optional text fields.
+pub fn Trace.event(mut t: Trace, index: u64, name: str, attrs: Map<str, str> = Map.new()) needs { std.sys.Clock } fails { Error } {
+    let fields: Map<str, EventValue> = Map.new()
+    attrs.for_each { key, value => fields.insert(key.clone(), .Text(value.clone())) }
+    t.event_at(index, name, std.sys.Clock.wall().ns, fields)?
+}
+
+/// Record an event at a Unix nanosecond timestamp, preserving numeric and boolean field types.
+pub fn Trace.event_at(mut t: Trace, index: u64, name: str, unix_ns: i64, fields: Map<str, EventValue> = Map.new()) fails { Error } {
+    require_span_open(t, index)?
+    if t.spans[index].events.len() >= 128 || fields.len() > 128 { fail .Full }
+    if unix_ns < 0 || name.is_empty() { fail .Invalid { detail: "invalid span event name or time" } }
+    fields.for_each { key, value =>
+        if key.is_empty() { fail Error.Invalid { detail: "empty span event attribute name" } }
+        if value is .Float(number) {
+            if !number.is_finite() { fail Error.Invalid { detail: "nonfinite span event field" } }
+        }
+        if value is .Floats(numbers) {
+            for number in numbers {
+                if !number.is_finite() { fail Error.Invalid { detail: "nonfinite span event field" } }
+            }
+        }
+    }
+    t.spans[index].events.push(SpanEvent {
+        name: name.clone(),
+        time_ns: unix_ns.to_u64(),
+        attributes: fields.clone(),
+    })
+}
+
+/// Connect another operation without changing this span's parent, such as a batch input.
+pub fn Trace.link(mut t: Trace, index: u64, target: Context, attrs: Map<str, str> = Map.new()) fails { Error } {
+    require_span_open(t, index)?
+    if t.spans[index].links.len() >= 128 || attrs.len() > 128 { fail .Full }
+    if !target.is_valid() || attrs.contains("") { fail .Invalid { detail: "invalid span link" } }
+    let sampled: u32 = if target.priority > 0 { 1 } else { 0 }
+    let headers = target.inject_with(.TraceContext, false)
+    t.spans[index].links.push(SpanLink {
+        trace_id: target.trace_id,
+        trace_high: target.trace_high,
+        span_id: target.span_id,
+        tracestate: headers.get("tracestate") ?? "",
+        flags: 0x80000000 | (target.flags.to_u32() & 254) | sampled,
+        attributes: attrs.clone(),
+    })
+}
