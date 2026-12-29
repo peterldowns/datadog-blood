@@ -1,0 +1,29 @@
+namespace datadog
+
+test "HTTP extraction continues the parent, invalid headers start a new trace" {
+    provide { std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let client = Client.start(Config {})?
+        let ctx = Context { trace_high: 1, trace_id: 2, span_id: 3, priority: -1 }
+        let headers = ctx.inject()
+        let t = client.incoming("request", headers)?
+        assert t.span()?.parent_id == 3
+        assert t.context()?.trace_id == 2 && t.priority() == -1
+        assert t.span()?.span_type == "web"
+        assert client.incoming("request", Map.new())?.span()?.parent_id == 0
+    }
+}
+
+test "trace batch validation retains the caller's buffer and disabling export drains it" {
+    provide { std.sys.Host } {
+        let client = Client.start(Config { max_traces: 1 })?
+        let traces: Vec<Trace> = [client.trace("open")?]
+        assert (try client.flush_traces(mut traces)).is_err()
+        traces.push(client.trace("other")?)
+        assert (try client.flush_traces(mut traces)) is .Err(.Full)
+        assert traces.len() == 2
+        let off = Client.start(Config { trace_enabled: false })?
+        off.flush_traces(mut traces)?
+        assert traces.is_empty()
+        client.flush_traces(mut traces)?
+    }
+}

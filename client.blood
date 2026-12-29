@@ -1,0 +1,41 @@
+namespace datadog
+
+/// Start a local root or continue an extracted parent, carrying sampling priority and baggage.
+pub fn Client.trace(client: Client, name: str, parent: Option<Context> = .None) -> Trace
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    match parent {
+        .None => Trace.start(client.config, name)?,
+        .Some(ctx) => Trace.resume(client.config, name, ctx)?,
+    }
+}
+
+/// Extract HTTP headers and start a server span. Invalid or absent context starts a new trace.
+pub fn Client.incoming(client: Client, name: str, headers: Map<str, str>) -> Trace
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let t = client.trace(name, extract(headers))?
+    t.span_type(0, "web")?
+    t.tag(0, "span.kind", "server")?
+    move t
+}
+
+/// Export one completed trace. No socket is opened when DD_TRACE_ENABLED is false.
+pub fn Client.send_trace(client: Client, trace: Trace)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if !client.config.trace_enabled { return }
+    post_traces(client, trace.payload()?, 1)?
+}
+
+/// Send a batch in a single HTTP request. The caller retains ownership even on error.
+pub fn Client.send_traces(client: Client, traces: [Trace])
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if !client.config.trace_enabled || traces.len() == 0 { return }
+    if traces.len() > client.config.max_traces { fail .Full }
+    post_traces(client, trace_payload(traces)?, traces.len())?
+}
+
+/// Clear the batch on success only. A timed-out request may already have reached the Agent.
+pub fn Client.flush_traces(client: Client, mut traces: Vec<Trace>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    client.send_traces(traces)?
+    traces.clear()
+}

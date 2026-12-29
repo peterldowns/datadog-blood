@@ -1,0 +1,39 @@
+namespace datadog
+
+/// Process RSS (when available) and cumulative counters on the calling Blood thread.
+/// Capture before encoding to exclude the allocations made by the current sample.
+pub struct Runtime {
+    pub rss_bytes: Option<u64>,
+    pub peak_rss_bytes: Option<u64>,
+    pub heap_allocs: u64,
+    pub heap_bytes: u64,
+    pub buffer_copies: u64,
+}
+
+/// Take one sample. Schedule this on a representative worker at your reporting interval.
+pub fn Runtime.snapshot() -> Runtime {
+    Runtime {
+        rss_bytes: std.perf.rss_bytes(),
+        peak_rss_bytes: std.perf.peak_rss_bytes(),
+        heap_allocs: std.perf.heap_allocs(),
+        heap_bytes: std.perf.heap_bytes(),
+        buffer_copies: std.perf.buffer_copies(),
+    }
+}
+
+/// Append the available gauges. Like successive gauge calls this can partially fill a batch.
+pub fn Stats.runtime(mut stats: Stats, sample: Runtime) fails { Error } {
+    if sample.rss_bytes is .Some(n) { stats.gauge("runtime.blood.rss_bytes", n.to_f64(), [])? }
+    if sample.peak_rss_bytes is .Some(n) { stats.gauge("runtime.blood.peak_rss_bytes", n.to_f64(), [])? }
+    stats.gauge("runtime.blood.thread.heap_allocs", sample.heap_allocs.to_f64(), [])?
+    stats.gauge("runtime.blood.thread.heap_bytes", sample.heap_bytes.to_f64(), [])?
+    stats.gauge("runtime.blood.thread.buffer_copies", sample.buffer_copies.to_f64(), [])?
+}
+
+test "runtime gauges distinguish missing RSS and measured zero" {
+    let stats = Stats.batch(Config {})?
+    stats.runtime(Runtime { rss_bytes: .None, peak_rss_bytes: .Some(0), heap_allocs: 1, heap_bytes: 23, buffer_copies: 3 })?
+    assert stats.packets()[0].lines().len() == 4
+    assert stats.packets()[0].contains("runtime.blood.peak_rss_bytes:0|g")
+    assert stats.packets()[0].contains("runtime.blood.thread.heap_bytes:23|g")
+}
