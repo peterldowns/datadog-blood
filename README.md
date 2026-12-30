@@ -23,9 +23,9 @@ In a second terminal, run the smoke script.
 
 The script sends four requests and prints the trace IDs accepted by the Agent. In Datadog Trace Explorer, use **Live Search** with `service:blood-web-example env:bloodlang-sdk-sandbox`. Open an item request and follow `http.request` → `catalog.lookup` → `sqlite.query`. The query resource shows `SELECT sku, name, category FROM items WHERE sku = ?` with the placeholder intact.
 
-[![Datadog Trace Explorer showing three spans for an item request, with the SQLite span selected](assets/ingested-trace.png)](assets/ingested-trace.png)
+[![Datadog waterfall for a 404 item request, showing the HTTP handler, catalog lookup, and parameterized SQLite query](assets/ingested-trace.png)](assets/ingested-trace.png)
 
-*The item request in Datadog Trace Explorer, with its SQLite span selected.*
+*Even a missing item gets a full trace. Datadog shows the 404 response, the catalog lookup, and the SQLite query with its `?` placeholder.*
 
 The server listens at `http://127.0.0.1:8080`. Set `BLOOD_WEB_PORT` to change the listener and `DD_TRACE_AGENT_URL` to change the trace destination. The [server source](examples/web.blood) shows how the request handler and SQL middleware share trace context.
 
