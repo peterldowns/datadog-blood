@@ -1,0 +1,154 @@
+namespace datadog.sql
+
+test "SQL spans keep operation labels and error categories while forwarding original arguments" {
+    let config = datadog.Config { service: "inventory" }
+    let parent = datadog.Context { trace_high: 0x1234, trace_id: 0x5678, span_id: 0x90ab, priority: 2 }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Postgres), Instrument(config, .Postgres, .Some(parent.clone())) } {
+        let statement: str = "SELECT 'private-literal' WHERE name = $1 -- private-comment"
+        let params: Vec<sql.Val> = [sql.text("private-parameter")]
+        let error = sql.Error.Syntax { at: 27 }
+        sql.RecorderCtrl.push_rows_err(error)
+        assert (try sql.Db.run(.Auto, .Query, statement, params.view_of(), 42)) is .Err(sql.Error.Syntax { at: 27 })
+        assert sql.RecorderCtrl.calls() == [sql.RecordedCall.Query { sql: statement.clone(), params: params.clone() }]
+
+        let traces = Recorder.take_traces()
+        assert traces.len() == 1
+        assert traces[0].is_finished()
+        assert traces[0].context()?.trace_hex() == parent.trace_hex()
+        assert traces[0].priority() == 2
+        let span = traces[0].span()?
+        assert span.parent_id == parent.span_id
+        assert span.service == "inventory"
+        assert span.name == "postgresql.query"
+        assert span.resource == "query"
+        assert span.span_type == "sql"
+        assert span.meta.get("span.kind")? == "client"
+        assert span.meta.get("db.system")? == "postgresql"
+        assert span.meta.get("db.operation")? == "query"
+        assert span.meta.get("error.type")? == "sql.Error.Syntax"
+        assert span.meta.get("error.msg")? == "database operation failed"
+        assert span.failed
+        assert Recorder.dropped() == 0
+    }
+}
+
+priv layer CheckedBatch: sql.Db needs { sql.Db } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if stmt_id != 80 || !(tx is .In(9)) || !(kind is .Returning) { fail sql.Error.Usage }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if !(tx is .In(9)) { fail sql.Error.Usage }
+        if ops.is_empty() { fail sql.Error.Transaction }
+        if ops.len() != 1 || ops[0].stmt_id != 41 || !(ops[0].kind is .Exec)
+            || ops[0].sql != "UPDATE products SET stock = ?" || ops[0].params != [sql.int(7)] {
+            fail sql.Error.Usage
+        }
+        [sql.BatchOut.Exec { changes: 67 }]
+    }
+
+    ..
+}
+
+test "SQL instrumentation preserves prepared IDs and delegates entire batches including empty ones" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Sqlite), CheckedBatch, Instrument(datadog.Config {}, .Sqlite, .None) } {
+        let rows = sql.Rows { columns: ["stock"], items: [] }
+        sql.RecorderCtrl.push_rows(rows)
+        let out = sql.Db.run(.In(9), .Returning, "UPDATE products SET stock = 3 RETURNING stock", [], 80)?
+        assert out == sql.BatchOut.Rows { rows }
+        let result = sql.Db.run_batch(.In(9), [sql.BatchOp {
+            kind: .Exec, sql: "UPDATE products SET stock = ?", params: [sql.int(7)], stmt_id: 41,
+        }])?
+        assert result == [sql.BatchOut.Exec { changes: 67 }]
+        assert (try sql.Db.run_batch(.In(9), [])) is .Err(sql.Error.Transaction)
+        let traces = Recorder.take_traces()
+        assert traces.len() == 3
+        assert traces[0].span()?.resource == "returning"
+        assert traces[1].span()?.resource == "batch"
+        assert !traces[1].span()?.failed
+        assert traces[2].span()?.failed
+    }
+}
+
+priv fn check_nested_savepoints(tx_id: u64) needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx_id) } {
+        let outer = sql.Db.begin(.Deferred)?
+        provide { sql.InTx(outer) } {
+            let inner = sql.Db.begin(.Deferred)?
+            sql.Db.commit(inner)?
+        }
+        sql.Db.rollback(outer)?
+    }
+}
+
+test "SQL instrumentation delegates transactions and lets nested InTx coordinate savepoints" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Sqlite), Instrument(datadog.Config {}, .Sqlite, .None) } {
+        sql.RecorderCtrl.push_foreign_keys_prior(.Off)
+        let (id, prior) = sql.Db.begin_with_foreign_keys(.On)?
+        assert prior == .Off
+        check_nested_savepoints(id)?
+        sql.Db.commit(id)?
+        let id2 = sql.Db.begin(.Immediate)?
+        sql.Db.rollback(id2)?
+        sql.Db.exec_script("SELECT 'script-literal'")?
+        assert sql.RecorderCtrl.calls() == [
+            sql.RecordedCall.BeginWithForeignKeys { mode: .On },
+            .TxExec { tx_id: id, sql: "SAVEPOINT sp_1", params: [] },
+            .TxExec { tx_id: id, sql: "SAVEPOINT sp_2", params: [] },
+            .TxExec { tx_id: id, sql: "RELEASE SAVEPOINT sp_2", params: [] },
+            .TxExec { tx_id: id, sql: "ROLLBACK TO SAVEPOINT sp_1", params: [] },
+            .TxExec { tx_id: id, sql: "RELEASE SAVEPOINT sp_1", params: [] },
+            .Commit { tx_id: id },
+            .Begin { mode: .Immediate },
+            .Rollback { tx_id: id2 },
+            .ExecScript { sql: "SELECT 'script-literal'" },
+        ]
+        let traces = Recorder.take_traces()
+        let operations: Vec<str> = []
+        for trace in traces { operations.push(trace.span()?.resource.clone()) }
+        assert operations == ["begin_with_foreign_keys", "savepoint", "savepoint", "release_savepoint",
+            "rollback_savepoint", "release_savepoint", "commit", "begin", "rollback", "exec_script"]
+    }
+}
+
+test "SQL never fails because instrumentation is disabled, full, or given invalid configuration" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Sqlite) } {
+        provide { Instrument(datadog.Config { trace_enabled: false }, .Sqlite, .None) } {
+            assert sql.exec("DELETE FROM queue", [])? == 0
+            assert Recorder.take_traces().is_empty()
+            assert Recorder.dropped() == 0
+        }
+        provide { Instrument(datadog.Config { max_traces: 1 }, .Sqlite, .None) } {
+            assert sql.exec("DELETE FROM queue", [])? == 0
+            sql.RecorderCtrl.push_exec_err(.Busy)
+            assert (try sql.exec("DELETE FROM queue", [])) is .Err(sql.Error.Busy)
+            assert Recorder.dropped() == 1
+            assert Recorder.take_traces().len() == 1
+            assert sql.exec("DELETE FROM queue", [])? == 0
+            assert Recorder.take_traces().len() == 1
+        }
+        provide { Instrument(datadog.Config { service: "" }, .Sqlite, .None) } {
+            assert sql.exec("DELETE FROM queue", [])? == 0
+            assert sql.exec("DELETE FROM queue", [])? == 0
+            assert Recorder.take_traces().is_empty()
+            assert Recorder.dropped() == 2
+        }
+        assert sql.RecorderCtrl.call_count() == 6
+    }
+}
+
+test "SQL statement resources retain placeholders and exclude bound arguments" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Sqlite), Instrument(datadog.Config {}, .Sqlite, .None) } {
+        let statement = "UPDATE items SET name = ? WHERE sku = ?"
+        Recorder.set_statement_resources(true)
+        let _ = sql.exec(statement, [sql.text("parameter-name"), sql.text("parameter-sku")])?
+        Recorder.set_statement_resources(false)
+        let _ = sql.exec(statement, [sql.text("other-name"), sql.text("other-sku")])?
+        let traces = Recorder.take_traces()
+        assert traces.len() == 2
+        assert traces[0].span()?.resource == statement
+        assert traces[0].span()?.meta.get("db.operation")? == "exec"
+        assert traces[1].span()?.resource == "exec"
+    }
+}

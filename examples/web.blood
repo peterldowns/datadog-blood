@@ -1,0 +1,152 @@
+/// Loopback web server with a server span and a traced internal Catalog service.
+namespace example.web
+
+priv const ITEMS_ROUTE: str = "/items/{sku}"
+priv const HEALTH_ROUTE: str = "/health"
+
+@derive(std.Json, sql.Row)
+priv struct Item {
+    sku: str,
+    name: str,
+    category: str,
+}
+
+priv service Catalog {
+    fn lookup(sku: str, mut active: Option<datadog.Trace>, mut queries: Vec<datadog.Trace>) -> Option<Item> fails { sql.Error };
+}
+
+priv fn find_item(sku: str) -> Option<Item> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Item>("SELECT sku, name, category FROM items WHERE sku = ?", [sql.text(sku)])?
+}
+
+priv layer Catalog.Sqlite(config: datadog.Config): Catalog needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    fn lookup(sku: str, mut active: Option<datadog.Trace>, mut queries: Vec<datadog.Trace>) -> Option<Item> fails { sql.Error } {
+        let .Some(trace) = active.take() else { return find_item(sku)? }
+        let child = (try trace.child(0, "catalog.lookup")).ok()
+        let result = if child is .Some(span) {
+            let parent = (try trace.context(span)).ok()
+            provide { datadog.sql.Instrument(config, .Sqlite, parent) } {
+                datadog.sql.Recorder.set_statement_resources(true)
+                let outcome = try find_item(sku)
+                queries = datadog.sql.Recorder.take_traces()
+                move outcome
+            }
+        } else { try find_item(sku) }
+        if child is .Some(span) {
+            trace.tag(span, "component", "catalog") ?? ()
+            trace.tag(span, "catalog.backend", "sqlite") ?? ()
+            match result {
+                .Ok(.Some(item)) => {
+                    trace.tag(span, "catalog.result", "hit") ?? ()
+                    trace.tag(span, "catalog.category", item.category) ?? ()
+                },
+                .Ok(.None) => trace.tag(span, "catalog.result", "miss") ?? (),
+                .Err(_) => {
+                    trace.tag(span, "catalog.result", "error") ?? ()
+                    trace.error(span, "catalog.lookup", "catalog query failed") ?? ()
+                },
+            }
+            trace.finish(span) ?? ()
+        }
+        active = .Some(move trace)
+        (move result)?
+    }
+}
+
+priv fn seed_catalog() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE items (sku TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL)")?
+    let _ = sql.exec("INSERT INTO items VALUES (?, ?, ?), (?, ?, ?)", [
+        sql.text("notebook"), sql.text("Pocket notebook"), sql.text("stationery"),
+        sql.text("mug"), sql.text("Ceramic mug"), sql.text("kitchen"),
+    ])?
+}
+
+priv fn propagation_headers(req: http.Request) -> Map<str, str> {
+    let headers: Map<str, str> = Map.new()
+    for key in [
+        "traceparent", "tracestate", "baggage", "x-datadog-trace-id", "x-datadog-parent-id",
+        "x-datadog-sampling-priority", "x-datadog-origin", "x-datadog-tags",
+    ] {
+        if req.header(key) is .Some(value) { headers.insert(key.clone(), move value) }
+    }
+    headers
+}
+
+priv fn respond(req: http.Request, mut trace: Option<datadog.Trace>, mut queries: Vec<datadog.Trace>) -> http.Response needs { Catalog, std.sys.Stdio } {
+    if http.unmatched_response(req) is .Some(response) { return move response }
+    if req.route_id() == 1 {
+        let sku = req.param(0) ?? ""
+        let found = Catalog.lookup(sku, mut trace, mut queries) catch {
+            _ => {
+                std.sys.Stdio.eprintln("catalog query failed")
+                return http.Response.text(500, "catalog query failed\n")
+            },
+        }
+        if found is .Some(item) { return http.Response.json(200, item) }
+        return http.Response.text(404, "item not found\n")
+    }
+    http.Response.text(200, "ok\n")
+}
+
+priv fn export_trace(client: datadog.Client, move trace: datadog.Trace, move queries: Vec<datadog.Trace>,
+    method: str, route: str, status: u16)
+    -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { datadog.Error } {
+    trace.http(0, method, route, status.to_u64())?
+    trace.finish()?
+    let trace_id = trace.context()?.trace_hex()
+    queries.push(move trace)
+    client.send_traces(queries.view_of())?
+    move trace_id
+}
+
+priv layer Web(client: datadog.Client, enabled: bool): http.App
+    needs { Catalog, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    fn routes(mut router: http.RouterBuilder) fails { http.RouteConflict } {
+        router.add(.Get, HEALTH_ROUTE, 0)?
+        router.add(.Get, ITEMS_ROUTE, 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let active: Option<datadog.Trace> = if enabled {
+            match move (try client.incoming("http.request", propagation_headers(req))) {
+                .Ok(trace) => .Some(move trace),
+                .Err(error) => {
+                    std.sys.Stdio.eprintln("cannot start trace: ${std.text.show(error)}")
+                    .None
+                },
+            }
+        } else { .None }
+        let queries: Vec<datadog.Trace> = []
+        let response = respond(req, mut active, mut queries)
+        let .Some(trace) = active.take() else { return move response }
+        let route = if req.route_pattern() is .Some(pattern) { pattern.to_owned() } else { "/unmatched" }
+        let id = export_trace(client, move trace, move queries, http.method_name(req.method()), route, response.status) catch {
+            error => {
+                std.sys.Stdio.eprintln("cannot export trace: ${std.text.show(error)}")
+                return move response
+            },
+        }
+        response.with_header("x-trace-id", id)
+    }
+}
+
+pub fn main() fails { datadog.Error, std.sys.IoError, http.RouteConflict, sql.Error } {
+    provide { std.sys.Host } {
+        let config = datadog.Config.from_env()?
+        config.service = std.sys.Env.var("DD_SERVICE") ?? "blood-web-example"
+        config.env = std.sys.Env.var("DD_ENV") ?? "bloodlang-sdk-sandbox"
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_WEB_PORT") ?? "8080") ?? 65536
+        if port > 65535 { fail datadog.Error.Invalid { detail: "invalid BLOOD_WEB_PORT" } }
+        let client = datadog.Client.start(config)?
+        provide { sql.sqlite.Memory, Catalog.Sqlite(config), Web(client, config.trace_enabled) } {
+            seed_catalog()?
+            let listener = http.listen(port.to_u16())?
+            defer std.sys.Net.close_quiet(move listener)
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer { signals.close() ?? () }
+            let bound_port = std.sys.Net.local_port(listener)?
+            std.sys.Stdio.eprintln("Blood web example at http://127.0.0.1:$bound_port")
+            http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+        }
+    }
+}

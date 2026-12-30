@@ -1,0 +1,9 @@
+Package {
+    name: "datadog.sql"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "datadog", caps: [.Clock, .Env, .Net, .Random, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

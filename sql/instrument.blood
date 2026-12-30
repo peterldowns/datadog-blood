@@ -1,0 +1,185 @@
+/// Datadog instrumentation around the Blood SQL service boundary.
+namespace datadog.sql
+
+pub service Recorder {
+    /// Move out completed SQL traces for export or inspection.
+    fn take_traces() -> Vec<datadog.Trace>;
+    /// Count spans lost to the capacity limit or recording errors in this scope.
+    fn dropped() -> u64;
+    /// Set whether future single-statement spans use the driver SQL as their resource.
+    fn set_statement_resources(enabled: bool);
+}
+
+priv struct Recording {
+    pending: Vec<datadog.Trace> = [],
+    in_flight: u64 = 0,
+    dropped: u64 = 0,
+    statement_resources: bool = false,
+}
+
+priv fn close_recording(move state: std.sync.Mutex<Recording>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn system_name(dialect: sql.Dialect) -> str {
+    match dialect {
+        .Sqlite => "sqlite",
+        .Postgres => "postgresql",
+        .Mysql => "mysql",
+        .Duckdb => "duckdb",
+    }
+}
+
+priv fn new_trace(config: datadog.Config, system: str, parent: Option<datadog.Context>, operation: str, resource: str)
+    -> datadog.Trace needs { std.sys.Clock, std.sys.Random } fails { datadog.Error } {
+    let trace = match parent {
+        .Some(context) => datadog.Trace.resume(config, "$system.query", context)?,
+        .None => datadog.Trace.start(config, "$system.query")?,
+    }
+    trace.sql(0, system, resource)?
+    trace.tag(0, "component", "sql")?
+    trace.tag(0, "db.operation", operation)?
+    move trace
+}
+
+priv fn start(state: std.sync.Mutex<Recording>, config: datadog.Config, system: str,
+    parent: Option<datadog.Context>, operation: str, statement: str = "") -> Option<datadog.Trace>
+    needs { std.sys.Clock, std.sys.Random } {
+    if !config.trace_enabled { return .None }
+    let reserved = state.with({ (mut recording: Recording) -> Option<bool> =>
+        if recording.pending.len() + recording.in_flight >= config.max_traces {
+            recording.dropped = recording.dropped.saturating_add(1)
+            .None
+        } else {
+            recording.in_flight += 1
+            .Some(recording.statement_resources)
+        }
+    })
+    let .Some(use_statement) = reserved else { return .None }
+
+    let label = if use_statement && !statement.is_empty() { statement.clone() } else { operation.clone() }
+    match try new_trace(config, system, parent, operation, label) {
+        .Ok(trace) => .Some(move trace),
+        .Err(_) => {
+            discard_slot(state)
+            .None
+        },
+    }
+}
+
+priv fn discard_slot(state: std.sync.Mutex<Recording>) {
+    state.with({ (mut recording: Recording) -> () =>
+        recording.in_flight -= 1
+        recording.dropped = recording.dropped.saturating_add(1)
+    })
+}
+
+priv fn error_kind(error: sql.Error) -> str {
+    match error {
+        .Connection => "sql.Error.Connection",
+        .Busy => "sql.Error.Busy",
+        .Timeout => "sql.Error.Timeout",
+        .UniqueViolation => "sql.Error.UniqueViolation",
+        .ForeignKeyViolation => "sql.Error.ForeignKeyViolation",
+        .Constraint => "sql.Error.Constraint",
+        .Syntax { .. } => "sql.Error.Syntax",
+        .NotFound => "sql.Error.NotFound",
+        .Decode => "sql.Error.Decode",
+        .Transaction => "sql.Error.Transaction",
+        .MigrationMismatch { .. } => "sql.Error.MigrationMismatch",
+        .Usage => "sql.Error.Usage",
+        .Internal => "sql.Error.Internal",
+    }
+}
+
+priv fn finish(mut trace: datadog.Trace, error: Option<sql.Error>) needs { std.sys.Clock } fails { datadog.Error } {
+    if error is .Some(err) { trace.error(0, error_kind(err), "database operation failed")? }
+    trace.finish()?
+}
+
+priv fn complete<T>(state: std.sync.Mutex<Recording>, move span: Option<datadog.Trace>, move outcome: Result<T, sql.Error>)
+    -> T needs { std.sys.Clock } fails { sql.Error } {
+    if move span is .Some(trace) {
+        let error: Option<sql.Error> = match outcome { .Ok(_) => .None, .Err(err) => .Some(err) }
+        if (try finish(mut trace, error)).is_err() {
+            discard_slot(state)
+        } else {
+            state.with({ (mut recording: Recording) -> () =>
+                recording.in_flight -= 1
+                recording.pending.push(move trace)
+            })
+        }
+    }
+    (move outcome)?
+}
+
+/// Trace operations against the enclosing Db. Opt in to sending the SQL passed to single-statement execution.
+/// Put `Instrument` outside the scope of `sql.InTx` so the transaction layers can communicate.
+pub layer Instrument(config: datadog.Config, dialect: sql.Dialect, parent: Option<datadog.Context>): sql.Db, Recorder
+    needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let system: str = system_name(dialect)
+    let state: std.sync.Mutex<Recording> = std.sync.Mutex.new<Recording>(Recording {})
+    defer close_recording(move state)
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let operation: str = match kind { .Query => "query", .Exec => "exec", .Returning => "returning" }
+        let span = start(state, config, system, parent, operation, s)
+        complete(state, move span, try sql.Db.run(tx, kind, s, params, stmt_id))?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        let span = start(state, config, system, parent, "batch")
+        complete(state, move span, try sql.Db.run_batch(tx, ops))?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        let span = start(state, config, system, parent, "exec_script")
+        complete(state, move span, try sql.Db.exec_script(s))?
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let span = start(state, config, system, parent, "begin")
+        complete(state, move span, try sql.Db.begin(mode))?
+    }
+
+    fn begin_with_foreign_keys(mode: sql.ForeignKeysMode) -> (u64, sql.ForeignKeysMode) fails { sql.Error } {
+        let span = start(state, config, system, parent, "begin_with_foreign_keys")
+        complete(state, move span, try sql.Db.begin_with_foreign_keys(mode))?
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let span = start(state, config, system, parent, "commit")
+        complete(state, move span, try sql.Db.commit(tx_id))?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        let span = start(state, config, system, parent, "rollback")
+        complete(state, move span, try sql.Db.rollback(tx_id))?
+    }
+
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        let operation: str = match op {
+            .Save => "savepoint",
+            .Release => "release_savepoint",
+            .Rollback => "rollback_savepoint",
+        }
+        let span = start(state, config, system, parent, operation)
+        complete(state, move span, try sql.Db.run_savepoint(tx_id, op, seq))?
+    }
+
+    fn take_traces() -> Vec<datadog.Trace> {
+        state.with({ (mut recording: Recording) -> Vec<datadog.Trace> =>
+            std.mem.replace(mut recording.pending, [])
+        })
+    }
+
+    fn dropped() -> u64 {
+        state.with({ (mut recording: Recording) -> u64 => recording.dropped })
+    }
+
+    fn set_statement_resources(enabled: bool) {
+        state.with({ (mut recording: Recording) -> () => recording.statement_resources = enabled })
+    }
+}

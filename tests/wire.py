@@ -5,12 +5,14 @@ Requires Python 3.10+, msgpack and Blood on PATH. Never uses credentials.
 
 import json
 import os
+import select
 import socket
 import subprocess
 import tempfile
 import time
 import unittest
-from http.client import parse_headers
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection, parse_headers
 from pathlib import Path
 
 import msgpack
@@ -121,6 +123,94 @@ class AgentWireTest(unittest.TestCase):
 
     def test_stalled_peer_cannot_block_exit(self):
         self.assertNotEqual(self.exchange([], stall=True)[0], 0)
+
+
+class WebTraceWireTest(unittest.TestCase):
+    def test_catalog_spans_and_export_failure(self):
+        with tempfile.TemporaryDirectory() as build, socket.socket() as agent:
+            binary = Path(build) / "web"
+            subprocess.run(
+                ["blood", "build", "--dev", "example.web.main", "-o", binary],
+                cwd=ROOT,
+                check=True,
+            )
+            agent.bind(("127.0.0.1", 0))
+            agent.listen()
+            agent.settimeout(5)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("DD_")}
+            env["BLOOD_WEB_PORT"] = "0"
+            env["DD_TRACE_AGENT_PORT"] = str(agent.getsockname()[1])
+            with subprocess.Popen([binary], stderr=subprocess.PIPE, env=env) as proc:
+                try:
+                    ready, _, _ = select.select([proc.stderr], [], [], 5)
+                    self.assertTrue(ready, "web example did not report its port")
+                    startup = proc.stderr.readline().decode().strip()
+                    self.assertRegex(startup, r"^Blood web example at http://127\.0\.0\.1:\d+$")
+                    port = int(startup.rsplit(":", 1)[1])
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        trace_id = "000000000000007b00000000000001c8"
+                        known = pool.submit(self.request, port, "/items/notebook?ignored=1", trace_id)
+                        (query,), (root, child) = self.receive(agent, 200)
+                        status, header, body = known.result(timeout=5)
+                        self.assertEqual((status, header), (200, trace_id))
+                        self.assertEqual(json.loads(body)["name"], "Pocket notebook")
+                        self.assertEqual(root["resource"], "GET /items/{sku}")
+                        self.assertEqual(root["parent_id"], 0x789)
+                        self.assertEqual(root["trace_id"], 0x1C8)
+                        self.assertEqual(root["meta"]["http.status_code"], "200")
+                        self.assertEqual(child["parent_id"], root["span_id"])
+                        self.assertEqual(child["trace_id"], root["trace_id"])
+                        self.assertEqual(child["name"], "catalog.lookup")
+                        self.assertEqual(child["meta"]["catalog.category"], "stationery")
+                        self.assertEqual(child["meta"]["catalog.backend"], "sqlite")
+                        self.assertEqual(child["meta"]["catalog.result"], "hit")
+                        self.assertEqual(query["parent_id"], child["span_id"])
+                        self.assertEqual(query["trace_id"], root["trace_id"])
+                        self.assertEqual(query["meta"]["_dd.p.tid"], root["meta"]["_dd.p.tid"])
+                        self.assertEqual(query["name"], "sqlite.query")
+                        self.assertEqual(query["type"], "sql")
+                        self.assertEqual(
+                            query["resource"], "SELECT sku, name, category FROM items WHERE sku = ?"
+                        )
+                        self.assertEqual(query["meta"]["db.system"], "sqlite")
+                        self.assertEqual(query["meta"]["db.operation"], "query")
+
+                        missing = pool.submit(self.request, port, "/items/unknown")
+                        (query,), (root, child) = self.receive(agent, 503)
+                        status, header, _ = missing.result(timeout=5)
+                        self.assertEqual((status, header), (404, None))
+                        self.assertEqual(root["meta"]["http.status_code"], "404")
+                        self.assertEqual(child["meta"]["catalog.result"], "miss")
+                        self.assertEqual(query["parent_id"], child["span_id"])
+                        self.assertEqual(query["error"], 0)
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+
+    @staticmethod
+    def request(port, route, trace_id=None):
+        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+        headers = {"traceparent": f"00-{trace_id}-0000000000000789-01"} if trace_id else {}
+        try:
+            conn.request("GET", route, headers=headers)
+            response = conn.getresponse()
+            return response.status, response.getheader("x-trace-id"), response.read()
+        finally:
+            conn.close()
+
+    def receive(self, agent, status):
+        conn, _ = agent.accept()
+        with conn, conn.makefile("rb") as request:
+            conn.settimeout(5)
+            self.assertEqual(request.readline(), b"POST /v0.4/traces HTTP/1.1\r\n")
+            headers = parse_headers(request)
+            body = request.read(int(headers["Content-Length"]))
+            conn.sendall(f"HTTP/1.1 {status} Result\r\nContent-Length: 0\r\n\r\n".encode())
+        return msgpack.unpackb(body, raw=False)
 
 
 if __name__ == "__main__":
