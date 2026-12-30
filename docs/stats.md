@@ -1,6 +1,6 @@
 # DogStatsD
 
-Send metrics, events and service checks to the Datadog Agent over UDP. The default destination is `127.0.0.1:8125`. The Agent forwards observations to Datadog and holds the API key.
+Send metrics, events and service checks to the Datadog Agent over UDP. The default destination is `127.0.0.1:8125`. The Agent forwards observations to Datadog and holds the API key. The [standalone client](compatibility.md#dogstatsd-client) adds an explicit lifecycle, aggregation and custom packet writers.
 
 ## Send a batch
 
@@ -65,7 +65,7 @@ stats.packed("latency", [.Timing(1.25), .Timing(2.5), .Timing(3.0)], [])?
 
 ### Events and checks
 
-Events require a nonempty title and text and take their source from `Config.source`. Set `priority` to `.Normal` or `.Low` and `alert_type` to `.Info`, `.Success`, `.Warning` or `.Error`. Service checks support `.Ok`, `.Warning`, `.Critical` and `.Unknown`. Both support `hostname`, `tags` and an optional `timestamp` in Unix seconds. Zero asks the Agent to supply the event or check time. The encoder escapes newlines, counts UTF-8 bytes after escaping, and rejects delimiter injection in metadata.
+Events require a nonempty title and text. The optional `Event.source_type` overrides `Config.source` for the event record. Set `priority` to `.Normal` or `.Low` and `alert_type` to `.Info`, `.Success`, `.Warning` or `.Error`. Service checks support `.Ok`, `.Warning`, `.Critical` and `.Unknown`. Both support `hostname`, `tags` and an optional `timestamp` in Unix seconds. Zero asks the Agent to supply the event or check time. The encoder escapes newlines, counts UTF-8 bytes after escaping, and rejects delimiter injection in metadata.
 
 ### Container metadata
 

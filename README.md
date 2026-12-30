@@ -1,33 +1,64 @@
-# blood-datadog
+# Datadog for Blood
 
-A native [Blood](https://github.com/anomalyco/blood) client for the Datadog Agent. Instrument a request explicitly or install a scoped provider for existing `std.Log` calls. The only package dependency is Blood's first-party `msgpack` encoder. No OpenTelemetry runtime, C bindings or code generation are required.
+Datadog for Blood is a native SDK for tracing requests and database queries, posting DogStatsD metrics, and correlating application logs. When a request is slow, you can follow it from the HTTP handler to the query it ran, then open the logs for that same request. The SDK sends traces and metrics to the Datadog Agent and writes correlated logs as JSON.
 
-| Signal | API | Delivery |
-| --- | --- | --- |
-| [APM](docs/traces.md) | `client.trace`, `trace.child`, `trace.http`, `trace.sql`, events, links, errors and sampling | MessagePack over HTTP to the Agent's `/v0.4/traces` |
-| [Distributed context](docs/propagation.md) | `client.incoming`, `context.inject`, `datadog.extract` | Datadog and W3C headers, 128-bit trace IDs and baggage |
-| [Metrics](docs/stats.md) | Counters, gauges, histograms, distributions, timers, sets, runtime gauges | Batched DogStatsD over UDP |
-| [Events and checks](docs/stats.md#events-and-checks) | `stats.event` and `stats.service_check` | DogStatsD event and service check records |
-| [Logs](docs/logs.md) | `client.log`, `client.log_json` and `datadog.Instrument` | Correlated JSON lines for an Agent file or container collector |
+[Install](#install) · [Run the demo](#quickstart-run-the-web-demo) · [API overview](#api-overview) · [Common use cases](#common-use-cases) · [Configuration](#configuration)
+
+## Quickstart: run the web demo
+
+Use **Blood 0.0.26** and **Clang 16+**. Start a local Datadog Agent with APM enabled at `127.0.0.1:8126` and configure the API key on the Agent. [Agent setup](docs/agent.md)
+
+From the repository root, start the server.
+
+```sh
+blood pkg fetch
+DD_SERVICE=blood-web-example DD_ENV=bloodlang-sdk-sandbox blood --frozen run example.web.main
+```
+
+In a second terminal, run the smoke script.
+
+```sh
+./examples/hit-web.sh
+```
+
+The script sends four requests and prints the trace IDs accepted by the Agent. In Datadog Trace Explorer, use **Live Search** with `service:blood-web-example env:bloodlang-sdk-sandbox`. Open an item request and follow `http.request` → `catalog.lookup` → `sqlite.query`. The query resource shows `SELECT sku, name, category FROM items WHERE sku = ?` with the placeholder intact.
+
+[![Datadog Trace Explorer showing three spans for an item request, with the SQLite span selected](assets/ingested-trace.png)](assets/ingested-trace.png)
+
+*The item request in Datadog Trace Explorer, with its SQLite span selected.*
+
+The server listens at `http://127.0.0.1:8080`. Set `BLOOD_WEB_PORT` to change the listener and `DD_TRACE_AGENT_URL` to change the trace destination. The [server source](examples/web.blood) shows how the request handler and SQL middleware share trace context.
 
 ## Install
 
-Use Blood **0.0.26** with Clang 16 or later on a supported native target. Blood is pre-alpha. This workspace pins the tested compiler. Follow [Blood's installation instructions](https://github.com/anomalyco/blood#get-started) to put `blood` on PATH.
-
-From your application's package directory, set `repo` to the absolute path of this Git checkout. The following command pins its current commit.
+From your application directory, set `repo` to the absolute path of a Git checkout containing the package layout below. Pin the dependency to the revision you want to use.
 
 ```sh
-repo="/absolute/path/to/blood-datadog"
-blood pkg add "file://$repo" --name datadog --path core --rev "$(git -C "$repo" rev-parse HEAD)" \
+repo=/absolute/path/to/datadog-blood
+rev=$(git -C "$repo" rev-parse HEAD)
+blood pkg add "file://$repo" --name datadog --path core --rev "$rev" \
   --caps Clock,Env,Net,Random,Stdio
 blood check
 ```
 
-A local file URL is machine-specific. For teams, use your own reachable Git URL in the same command. Commit the application's `package.blood` and `package.lock`. The library does not require filesystem, process or scheduler capabilities. Its concurrency tests use the scheduler.
+For a shared project, use a reachable Git URL and check in `package.blood` and `package.lock`. Add the optional packages from the same revision, using their listed names and paths. Blood requires `BLOOD_PKG_ALLOW_LOCAL=1` when an optional package and its shared dependency are fetched from a local file URL.
 
-## Record a request
+## API overview
 
-[Configure a local Agent](docs/agent.md) for APM, DogStatsD and log collection. Set `DD_SERVICE`, `DD_ENV`, `DD_VERSION` and `DD_SOURCE` on the application. The API key belongs on the Agent. The library never reads it.
+Use `datadog.Client` if you want one entry point for traces, metrics, and logs. Add a standalone package when you want its own lifecycle or when you want to instrument an existing `sql.Db` provider.
+
+| Package | Path | What it provides |
+| --- | --- | --- |
+| `datadog` | `core` | Manual spans, Datadog and W3C context, a DogStatsD batch encoder, and correlated JSON logs. [Traces](docs/traces.md) · [Logs](docs/logs.md) |
+| `datadog.tracer` | `tracer` | Bounded trace export, an in-memory recorder, and configurable Datadog, W3C, and B3 propagation. [Tracer guide](docs/compatibility.md#manual-tracer) |
+| `datadog.statsd` | `statsd` | Metrics, events, and service checks with buffering, aggregation, and UDP or custom writers. [DogStatsD guide](docs/stats.md) |
+| `datadog.sql` | `sql` | Scoped tracing around Blood's `sql.Db` for queries, batches, and transactions, with opt-in SQL templates. [SQL guide](docs/sql.md) |
+
+## Common use cases
+
+### Trace a request and correlate its logs
+
+Start a root span for the request and a child span for the work you want to measure. Use a route template such as `/items/:sku` so requests for different items group under the same resource.
 
 ```blood
 namespace app
@@ -35,52 +66,76 @@ namespace app
 pub fn main() fails { datadog.Error } {
     provide { std.sys.Host } {
         let client = datadog.Client.from_env()?
-        let stats = client.stats()?
         let trace = client.trace("http.request")?
-        trace.http(0, "GET", "/items/:id", 200)?
 
-        let lookup = trace.child(0, "cache.get")?
-        trace.tag(lookup, "cache.result", "hit")?
+        let lookup = trace.child(0, "catalog.lookup")?
+        trace.tag(lookup, "catalog.result", "hit")?
         trace.finish(lookup)?
 
-        client.log(.Info, "Item served", [.Bool("cached", true)], .Some(trace.context()?))?
+        trace.http(0, "GET", "/items/:sku", 200)?
+        client.log(.Info, "Item served", [], .Some(trace.context()?))?
         trace.finish()?
-        stats.incr("shop.requests", ["route:items", "status:200"])?
-        client.flush_stats(mut stats)?
         client.send_trace(trace)?
     }
 }
 ```
 
-The example propagates export failures so they are visible. In a request handler, decide how to report telemetry errors independently of application errors. Reuse a client, batch completed traces with `client.flush_traces(mut pending)?`, and flush metrics before exit. No background worker survives the call.
+For incoming requests that already carry a trace context, use `client.incoming`. For existing `std.Log` calls, install `datadog.Instrument` to capture spans and correlate logs in a scope. [Distributed propagation](docs/propagation.md) · [Scoped logging example](examples/scoped.blood)
 
-If your code already calls `std.Log.info`, `std.Log.span` or `std.Log.with_span`, see the [scoped example](examples/scoped.blood). The provider handles parent selection, timing, status and log correlation. Explicit spans and headers follow the [Go tracer's manual model](https://docs.datadoghq.com/tracing/trace_collection/dd_libraries/go/?tab=manualinstrumentation). The [Rust guide](https://docs.datadoghq.com/tracing/trace_collection/dd_libraries/rust/) describes the equivalent operations through OpenTelemetry.
+### Send metrics, events, and service checks
 
-## Run the examples
+Use `datadog.statsd.Client` for DogStatsD alone. The second argument to `metric` specifies the metric type and value. `close` flushes buffered packets before shutdown.
+
+```blood
+namespace app
+
+pub fn main() fails { datadog.Error } {
+    provide { std.sys.Host } {
+        let metrics = datadog.statsd.Client.from_env()?
+        metrics.metric("catalog.lookups", .Count(1), ["result:hit"])?
+        metrics.metric("catalog.lookup_ms", .Distribution(2.4), [])?
+        metrics.service_check(datadog.ServiceCheck {
+            name: "catalog.ready",
+            status: .Ok,
+        })?
+        metrics.close()?
+    }
+}
+```
+
+Use `metrics.event` for an event with a title, text, and tags. Long-running processes can call `flush` periodically. The [DogStatsD guide](docs/stats.md) covers sampling, value packing, and packet limits.
+
+### Trace database calls
+
+Wrap your existing `sql.Db` adapter with `datadog.sql.Instrument`. Pass the current span context so statements appear as children of the work that triggered them. Drain `datadog.sql.Recorder.take_traces()` before leaving the scope and send those traces with the request spans.
+
+The SQL layer uses operation names as resources by default. If your statements are parameterized and you want to see their text in Datadog, call `datadog.sql.Recorder.set_statement_resources(true)` inside the scope. Bound parameters stay out of the trace. [SQL guide and working example](docs/sql.md)
+
+The [full telemetry example](examples/main.blood) ties traces, logs, metrics, an event, and a service check together. Run it with `blood --frozen run example.main`.
+
+## Configuration
+
+| Setting | What it controls |
+| --- | --- |
+| `DD_SERVICE`, `DD_ENV`, `DD_VERSION` | Application identity across signals. |
+| `DD_TRACE_AGENT_URL` | Trace intake, defaulting to `http://127.0.0.1:8126`. |
+| `DD_DOGSTATSD_URL` | DogStatsD intake, defaulting to `udp://127.0.0.1:8125`. |
+| `DD_TRACE_ENABLED` | Trace export. Set it to `false` to turn off export. |
+| `DD_TRACE_SAMPLE_RATE` | Fixed head sampling rate from `0` to `1`. |
+
+Set `DD_API_KEY` on the Agent. For the remaining environment variables, propagation formats, and delivery behavior, see the [Agent guide](docs/agent.md) and [propagation guide](docs/propagation.md).
+
+## Verify locally
 
 ```sh
 blood pkg fetch
-blood run example.main
-blood run example.scoped.main
-```
-
-These commands send synthetic data to loopback Agents. Both use `env:bloodlang-sdk-sandbox` and `service:bloodlang-sdk-smoke` with source `bloodlang-sdk-smoke`. [The full example](examples/main.blood) takes optional `DD_TRACE_AGENT_PORT` and `DD_DOGSTATSD_PORT` overrides. It simulates a downstream HTTP boundary in memory, writes one JSON line, and submits two related trace chunks alongside application and runtime metrics, a service check and an event. The [Agent guide](docs/agent.md) covers collection, search and isolation.
-
-## Verify without Datadog
-
-```sh
 blood --frozen check
 blood --frozen lint
-blood --frozen test
 blood --frozen test --engine native --release
-mkdir -p build
-blood --frozen build example.main -o build/smoke
 ```
 
-Use `blood test` with its default engine selection or native mode. Host services, sockets and task scheduling require native execution. The tests need no API key or running Agent. Fetch the locked dependency once before using `--frozen`.
+For the wire tests, run `python tests/wire.py` with Python 3.10+ and `msgpack` installed. The tests build the examples and decode HTTP trace payloads and UDP metrics using loopback receivers. They verify trace parentage, the SQL template, and how the web server responds when export fails. Both suites run without a Datadog Agent or API key.
 
-An optional independent receiver test requires Python 3.10+ and the Python `msgpack` package. Run `python tests/wire.py`. It builds a Blood application, captures its loopback traffic, decodes the MessagePack independently, matches the log IDs and checks the UDP packet tags. It also tests fragmented replies, redirects, throttling, server errors, truncation, large headers and a stalled peer.
+## Compatibility
 
-## Scope
-
-This is a community library for manual instrumentation and Blood's standard logging service. It has no Orchestrion compiler pass, automatic framework patches, continuous profiler, AppSec agent or remote configuration. Transport targets a trusted local Agent over HTTP and UDP. The Agent handles encryption to the Datadog site and computes APM statistics. Sampling uses explicit priorities or a fixed rate. The client ignores feedback rates in Agent responses. See [configuration and delivery semantics](docs/agent.md#application-settings) before deploying.
+If you're coming from the Go SDKs, the [compatibility matrix](docs/compatibility.md#upstream-coverage) maps the Blood APIs to [datadog-go](https://github.com/DataDog/datadog-go) and [dd-trace-go](https://github.com/DataDog/dd-trace-go), including what still needs an implementation.
