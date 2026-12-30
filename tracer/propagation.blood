@@ -1,0 +1,166 @@
+namespace datadog.tracer
+
+/// Supported trace header families. W3C baggage can be propagated with any of them.
+@derive(Copy, std.Eq)
+pub enum Format { Datadog, TraceContext, B3, B3Multi }
+
+pub fn inject(context: datadog.Context, formats: [Format] = [.Datadog, .TraceContext], baggage: bool = true) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if !context.is_valid() { return out }
+    for format in formats {
+        match format {
+            .Datadog => copy_headers(mut out, context.inject_with(.Datadog, false)),
+            .TraceContext => copy_headers(mut out, context.inject_with(.TraceContext, false)),
+            .B3 => out.insert("b3", "${b3_trace_id(context)}-${context.span_hex()}-${b3_sampled(context)}"),
+            .B3Multi => {
+                out.insert("x-b3-traceid", b3_trace_id(context))
+                out.insert("x-b3-spanid", context.span_hex())
+                out.insert("x-b3-sampled", b3_sampled(context))
+            },
+        }
+    }
+    if baggage {
+        let value = context.baggage_header()
+        if !value.is_empty() { out.insert("baggage", move value) }
+    }
+    out
+}
+
+priv fn copy_headers(mut out: Map<str, str>, src: Map<str, str>) {
+    src.for_each { key, value => out.insert(key.clone(), value.clone()) }
+}
+
+/// Extract the first valid parent in caller-supplied order.
+pub fn extract(headers: Map<str, str>, formats: [Format] = [.Datadog, .TraceContext], baggage: bool = true)
+    -> Option<datadog.Context> {
+    for format in formats {
+        let result = match format {
+            .Datadog => datadog.extract_with(headers, .Datadog, false),
+            .TraceContext => datadog.extract_with(headers, .TraceContext, false),
+            .B3 => extract_b3(headers),
+            .B3Multi => extract_b3_multi(headers),
+        }
+        if result is .Some(context) {
+            if baggage { context.baggage = datadog.extract_baggage(headers) }
+            return .Some(move context)
+        }
+    }
+    .None
+}
+
+priv fn b3_trace_id(context: datadog.Context) -> str {
+    if context.trace_high == 0 { return std.text.fmt_hex_u64(context.trace_id, 16) }
+    context.trace_hex()
+}
+
+priv fn b3_sampled(context: datadog.Context) -> str {
+    if context.priority > 0 { "1" } else { "0" }
+}
+
+priv fn extract_b3(headers: Map<str, str>) -> Option<datadog.Context> {
+    let h = b3_headers(headers, true)?
+    let value = h.get("b3") ?? return .None
+    let parts: Vec<str> = []
+    for chunk in value.split("-") { parts.push(chunk.clone()) }
+    if parts.len() < 2 || parts.len() > 4 { return .None }
+    if parts.len() == 4 && std.log.SpanId.from_hex(std.text.ascii_lower_str(parts[3])).is_none() { return .None }
+    let priority = if parts.len() >= 3 {
+        match parts[2] {
+            "0" => 0i64,
+            "1" => 1i64,
+            "d" => 2i64,
+            _ => return .None,
+        }
+    } else { 1i64 }
+    b3_context(parts[0], parts[1], priority)
+}
+
+priv fn extract_b3_multi(headers: Map<str, str>) -> Option<datadog.Context> {
+    let h = b3_headers(headers, false)?
+    let trace = h.get("x-b3-traceid") ?? return .None
+    let span = h.get("x-b3-spanid") ?? return .None
+    let priority = if (h.get("x-b3-flags") ?? "") == "1" { 2i64 } else {
+        match h.get("x-b3-sampled") ?? "1" {
+            "0" | "false" => 0i64,
+            "1" | "true" => 1i64,
+            _ => return .None,
+        }
+    }
+    b3_context(trace, span, priority)
+}
+
+priv fn b3_context(trace: str, span: str, priority: i64) -> Option<datadog.Context> {
+    let id = std.log.SpanId.from_hex(std.text.ascii_lower_str(span))?
+    let normalized = std.text.ascii_lower_str(trace)
+    if normalized.len() == 16 {
+        let low = std.log.SpanId.from_hex(normalized)?
+        return .Some(datadog.Context { trace_id: low.as_u64(), span_id: id.as_u64(), priority })
+    }
+    let full = std.log.TraceId.from_hex(normalized)?
+    .Some(datadog.Context { trace_high: full.hi(), trace_id: full.lo(), span_id: id.as_u64(), priority })
+}
+
+priv fn b3_headers(headers: Map<str, str>, single: bool) -> Option<Map<str, str>> {
+    let found: Map<str, str> = Map.new()
+    for key in headers.keys_view() {
+        if key.len() > 12 { continue }
+        let name = std.text.ascii_lower_str(key)
+        let wanted = if single { name == "b3" } else {
+            name == "x-b3-traceid" || name == "x-b3-spanid" || name == "x-b3-sampled" || name == "x-b3-flags"
+        }
+        if !wanted { continue }
+        let .Some(value) = headers.get_view(key) else { continue }
+        if value.len() > 72 || found.contains(name) { return .None }
+        found.insert(move name, value.to_owned().trim())
+    }
+    .Some(move found)
+}
+
+/// Independently configure the formats accepted from peers and written to peers.
+pub struct Propagation {
+    pub inject_formats: Vec<Format> = [.Datadog, .TraceContext],
+    pub extract_formats: Vec<Format> = [.Datadog, .TraceContext],
+    pub inject_baggage: bool = true,
+    pub extract_baggage: bool = true,
+}
+
+priv fn parse_styles(value: str) -> (Vec<Format>, bool) fails { datadog.Error } {
+    let formats: Vec<Format> = []
+    let baggage = false
+    if std.text.ascii_lower_str(value.trim()) == "none" { return (move formats, false) }
+    for part in value.split(",") {
+        match std.text.ascii_lower_str(part.trim()) {
+            "datadog" => formats.push(.Datadog),
+            "tracecontext" => formats.push(.TraceContext),
+            "b3 single header" | "b3single" => formats.push(.B3),
+            "b3" | "b3multi" => formats.push(.B3Multi),
+            "baggage" => baggage = true,
+            _ => fail .Invalid { detail: "invalid trace propagation style" },
+        }
+    }
+    (move formats, baggage)
+}
+
+/// Read the common style and the optional direction-specific overrides.
+pub fn Propagation.from_env() -> Propagation needs { std.sys.Env } fails { datadog.Error } {
+    let common = std.sys.Env.var("DD_TRACE_PROPAGATION_STYLE") ?? ""
+    let fallback = if common.is_empty() { "datadog,tracecontext,baggage" } else { common.clone() }
+    let outgoing = std.sys.Env.var("DD_TRACE_PROPAGATION_STYLE_INJECT") ?? ""
+    let incoming = std.sys.Env.var("DD_TRACE_PROPAGATION_STYLE_EXTRACT") ?? ""
+    let (inject_formats, inject_baggage) = parse_styles(if outgoing.is_empty() { fallback.clone() } else { outgoing })?
+    let (extract_formats, extract_baggage) = parse_styles(if incoming.is_empty() { fallback } else { incoming })?
+    Propagation {
+        inject_formats: move inject_formats,
+        extract_formats: move extract_formats,
+        inject_baggage: inject_baggage,
+        extract_baggage: extract_baggage,
+    }
+}
+
+pub fn Propagation.inject(p: Propagation, context: datadog.Context) -> Map<str, str> {
+    inject(context, p.inject_formats.view_of(), p.inject_baggage)
+}
+
+pub fn Propagation.extract(p: Propagation, headers: Map<str, str>) -> Option<datadog.Context> {
+    extract(headers, p.extract_formats.view_of(), p.extract_baggage)
+}

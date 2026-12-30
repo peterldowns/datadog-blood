@@ -4,9 +4,38 @@ namespace datadog
 /// A validated configuration and resolved addresses. Share by borrowing or cloning.
 pub struct Client {
     priv config: Config,
-    priv apm: std.sys.SocketAddr,
+    priv apm: TraceAgent,
     priv dogstatsd: std.sys.SocketAddr,
+}
+
+/// An HTTP Trace Agent exporter that does not configure or resolve DogStatsD.
+pub struct TraceAgent {
+    priv addr: std.sys.SocketAddr,
     priv authority: str,
+    priv timeout_ms: u64,
+    priv max_traces: u64,
+    priv enabled: bool,
+}
+
+priv fn trace_agent(config: Config, ep: Endpoint, addr: std.sys.SocketAddr) -> TraceAgent {
+    let host = if ep.host.contains(":") { "[${ep.host}]" } else { ep.host.clone() }
+    TraceAgent {
+        addr: addr,
+        authority: "$host:${ep.port}",
+        timeout_ms: config.timeout_ms,
+        max_traces: config.max_traces,
+        enabled: config.trace_enabled,
+    }
+}
+
+pub fn TraceAgent.resolve(config: Config) -> TraceAgent needs { std.sys.Dns } fails { Error } {
+    validate_tracing(config)?
+    let ep = trace_endpoint(config)?
+    if !config.trace_enabled {
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", ep.port) catch { _ => fail .Invalid { detail: "invalid loopback address" } }
+        return trace_agent(config, ep, addr)
+    }
+    trace_agent(config, ep, resolve_agent(ep)?)
 }
 
 /// Resolve hostnames once at startup. Numeric IPv4 and IPv6 literals bypass DNS.
@@ -14,13 +43,11 @@ pub fn Client.start(config: Config) -> Client needs { std.sys.Dns } fails { Erro
     config.validate()?
     let apm = trace_endpoint(config)?
     let stats = stats_endpoint(config)?
-    let host = if apm.host.contains(":") { "[${apm.host}]" } else { apm.host.clone() }
     let dest = resolve_agent(stats)?
     Client {
         config: config.clone(),
-        apm: if !config.trace_enabled || apm.host == stats.host { dest.with_port(apm.port) } else { resolve_agent(apm)? },
+        apm: trace_agent(config, apm, if !config.trace_enabled || apm.host == stats.host { dest.with_port(apm.port) } else { resolve_agent(apm)? }),
         dogstatsd: dest,
-        authority: "$host:${apm.port}",
     }
 }
 
@@ -125,7 +152,7 @@ priv fn read_response(fd: std.os.Fd, deadline: u64)
     fail .Transport { detail: "Agent response headers exceed 16 KiB" }
 }
 
-priv fn post_traces(c: Client, payload: [u8], count: u64)
+priv fn post_traces(c: TraceAgent, payload: [u8], count: u64)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     if payload.len() > 10_000_000 { fail .Invalid { detail: "trace payload exceeds 10 MB" } }
     let request = std.bytes.Bytes.with_capacity(payload.len() + 512)
@@ -135,9 +162,9 @@ priv fn post_traces(c: Client, payload: [u8], count: u64)
     request.push_str("Datadog-Meta-Lang-Version: 0.0.26\r\nDatadog-Meta-Tracer-Version: 0.1.0\r\n")
     request.push_str("Connection: close\r\n\r\n")
     request.push_bytes(payload)
-    let ns = c.config.timeout_ms * 1_000_000
+    let ns = c.timeout_ms * 1_000_000
     let deadline = std.sys.Clock.now().saturating_add(ns)
-    let fd = std.sys.Net.connect(c.apm, std.sys.poll_timespec(.Some(ns))) catch { e => fail io_error("connect", e) }
+    let fd = std.sys.Net.connect(c.addr, std.sys.poll_timespec(.Some(ns))) catch { e => fail io_error("connect", e) }
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true) catch { e => fail io_error("set nonblocking", e) }
     write_request(fd, request, deadline)?

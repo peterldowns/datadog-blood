@@ -1,0 +1,114 @@
+namespace datadog.statsd
+
+priv service TestSink {
+    fn packets() -> Vec<str>;
+    fn resume();
+}
+
+priv struct Received {
+    packets: Vec<str> = [],
+    reject: bool = true,
+}
+
+priv fn release_receiver(move state: std.sync.Mutex<Received>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv layer Receiver: PacketSink, TestSink {
+    let state: std.sync.Mutex<Received> = std.sync.Mutex.new<Received>(Received {})
+    defer release_receiver(move state)
+
+    fn write(packet: str) fails { datadog.Error } {
+        let accepted = std.sync.Mutex.with(state) { mut r =>
+            if r.reject && r.packets.len() == 1 { return false }
+            r.packets.push(packet.clone())
+            true
+        }
+        if !accepted { fail .Transport { detail: "test writer unavailable" } }
+    }
+
+    fn packets() -> Vec<str> {
+        std.sync.Mutex.with(state) { mut r => r.packets.clone() }
+    }
+
+    fn resume() {
+        std.sync.Mutex.with(state) { mut r => r.reject = false }
+    }
+}
+
+test "custom writer retries the unsent suffix and close stays retryable" {
+    provide { Receiver, std.sys.Random.Fixed } {
+        let client = Client.with_writer(datadog.Config { max_packet_bytes: 40 })?
+        client.metric("first", .Count(10))?
+        client.metric("second", .Gauge(2.0))?
+        client.metric("dropped", .Gauge(100.0), [], 0.0)?
+        client.set("seen", "no", [], 0.0)?
+        assert client.pending_packets() == 2
+        assert (try client.close_to()) is .Err(.Transport { .. })
+        assert !client.is_closed()
+        assert client.pending_packets() == 1
+        assert client.telemetry().packets_sent == 1
+        assert client.telemetry().flush_failures == 1
+        assert client.telemetry().sampled_out == 2
+        TestSink.resume()
+        client.close_to()?
+        client.close_to()?
+        assert (try client.metric("closed", .Count(1))) is .Err(.Closed)
+        assert client.pending_packets() == 0
+        assert client.is_closed()
+        assert TestSink.packets() == [
+            "first:10|c|#service:blood,source:blood",
+            "second:2|g|#service:blood,source:blood",
+        ]
+    }
+}
+
+test "bounded aggregation drains in multiple batches and groups unordered tags" {
+    provide { Receiver, std.sys.Random.Fixed } {
+        TestSink.resume()
+        let client = Client.with_writer(datadog.Config { max_packets: 1, max_packet_bytes: 63 })?
+        client.enable_aggregation(3)?
+        client.metric("request", .Count(5), ["method:get", "route:items"])?
+        client.metric("request", .Count(-2), ["route:items", "method:get"])?
+        client.metric("depth", .Gauge(1.0))?
+        client.metric("depth", .Gauge(7.0))?
+        client.set("members", "red")?
+        client.set("members", "red")?
+        assert (try client.set("members", "blue")) is .Err(.Full)
+        assert client.pending_aggregates() == 3
+        client.close_to()?
+        let packets = TestSink.packets()
+        assert packets.len() == 3
+        assert packets.contains("request:3|c|#service:blood,source:blood,method:get,route:items")
+        assert packets.contains("depth:7|g|#service:blood,source:blood")
+        assert packets.contains("members:red|s|#service:blood,source:blood")
+        assert client.telemetry().metrics == 6
+        assert client.pending_aggregates() == 0
+    }
+}
+
+test "UDP client is independent of the trace endpoint" {
+    provide { std.sys.Host } {
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        let client = Client.start(datadog.Config {
+            trace_url: "invalid trace URL",
+            stats_port: std.sys.Net.local_port(socket)?,
+        })?
+        client.metric("value", .Count(1))?
+        client.close()?
+        let data = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(socket, mut data, 1024)?
+        assert data.to_str()? == "value:1|c|#service:blood,source:blood"
+    }
+}
+
+test "pre-sampled packs keep the caller's rate on the wire without sampling again" {
+    provide { Receiver } {
+        let client = Client.with_writer(datadog.Config {})?
+        client.packed("duration", [.Distribution(1.0), .Distribution(2.0)], [], 0.25)?
+        client.close_to()?
+        assert TestSink.packets() == ["duration:1:2|d|@0.25|#service:blood,source:blood"]
+        assert client.telemetry().metrics == 2
+    }
+}

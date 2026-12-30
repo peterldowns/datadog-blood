@@ -62,28 +62,45 @@ priv fn validate_tags(tags: Vec<str>) fails { Error } {
     }
 }
 
-/// Check all shared limits and reject delimiters before constructing wire data.
-pub fn Config.validate(c: Config) fails { Error } {
+priv fn validate_identity(c: Config) fails { Error } {
     if !tag_text_ok(c.service) || !tag_text_ok(c.source)
         || (!c.env.is_empty() && !tag_text_ok(c.env))
         || (!c.version.is_empty() && !tag_text_ok(c.version)) {
         fail Error.Invalid { detail: "invalid service, source, environment or version" }
     }
     validate_tags(c.tags)?
+}
+
+priv fn validate_stats(c: Config) fails { Error } {
+    validate_identity(c)?
+    if c.max_packets == 0 || c.max_packet_bytes == 0 || c.max_packet_bytes > 65_507 {
+        fail Error.Invalid { detail: "invalid DogStatsD packet limits" }
+    }
+}
+
+/// Check all shared limits and reject delimiters before constructing wire data.
+pub fn Config.validate(c: Config) fails { Error } {
+    validate_stats(c)?
+    validate_apm(c)?
+    let _ = stats_endpoint(c)?
+}
+
+priv fn validate_tracing(c: Config) fails { Error } {
+    validate_identity(c)?
+    validate_apm(c)?
+}
+
+priv fn validate_apm(c: Config) fails { Error } {
     if !(c.sample_rate >= 0.0 && c.sample_rate <= 1.0) {
         fail Error.Invalid { detail: "trace sample rate must be between zero and one" }
     }
     if c.max_spans == 0 || c.max_spans > 100_000 || c.max_traces == 0 || c.max_traces > 100_000 {
         fail Error.Invalid { detail: "invalid span or trace limit" }
     }
-    if c.max_packets == 0 || c.max_packet_bytes == 0 || c.max_packet_bytes > 65_507 {
-        fail Error.Invalid { detail: "invalid DogStatsD packet limits" }
-    }
     if c.timeout_ms == 0 || c.timeout_ms > 600_000 {
         fail Error.Invalid { detail: "timeout_ms must be between 1 and 600000" }
     }
     let _ = trace_endpoint(c)?
-    let _ = stats_endpoint(c)?
 }
 
 /// Unified service tags plus application tags, in deterministic wire order.
@@ -149,18 +166,39 @@ priv fn env_port(key: str, fallback: u16) -> u16 needs { std.sys.Env } fails { E
     n.to_u16()
 }
 
-/// Load Datadog environment variables. Explicit endpoint URLs win over port variables.
-pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Error } {
+priv fn identity_from_env() -> Config needs { std.sys.Env } {
     let c = Config {}
     c.service = std.sys.Env.var("DD_SERVICE") ?? "blood"
     c.env = std.sys.Env.var("DD_ENV") ?? ""
     c.version = std.sys.Env.var("DD_VERSION") ?? ""
     c.source = std.sys.Env.var("DD_SOURCE") ?? "blood"
     c.agent_host = std.sys.Env.var("DD_AGENT_HOST") ?? "127.0.0.1"
-    c.trace_url = std.sys.Env.var("DD_TRACE_AGENT_URL") ?? ""
+    if std.sys.Env.var("DD_TAGS") is .Some(raw) {
+        let delim = if raw.contains(",") { "," } else { " " }
+        for tag in raw.split(delim) {
+            if !tag.trim().is_empty() { c.tags.push(tag.trim()) }
+        }
+    }
+    c
+}
+
+priv fn stats_env(mut c: Config) needs { std.sys.Env } fails { Error } {
     c.stats_url = std.sys.Env.var("DD_DOGSTATSD_URL") ?? ""
-    if c.trace_url.is_empty() { c.trace_port = env_port("DD_TRACE_AGENT_PORT", 8126)? }
     if c.stats_url.is_empty() { c.stats_port = env_port("DD_DOGSTATSD_PORT", 8125)? }
+}
+
+/// Read just the shared service identity and DogStatsD environment settings.
+pub fn Config.stats_from_env() -> Config needs { std.sys.Env } fails { Error } {
+    let c = identity_from_env()
+    stats_env(mut c)?
+    validate_stats(c)?
+    let _ = stats_endpoint(c)?
+    c
+}
+
+priv fn trace_env(mut c: Config) needs { std.sys.Env } fails { Error } {
+    c.trace_url = std.sys.Env.var("DD_TRACE_AGENT_URL") ?? ""
+    if c.trace_url.is_empty() { c.trace_port = env_port("DD_TRACE_AGENT_PORT", 8126)? }
     if std.sys.Env.var("DD_TRACE_SAMPLE_RATE") is .Some(s) {
         c.sample_rate = std.num.parse_f64(s) catch { _ => fail Error.Invalid { detail: "invalid DD_TRACE_SAMPLE_RATE" } }
     }
@@ -171,12 +209,21 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Error } {
             _ => fail Error.Invalid { detail: "invalid DD_TRACE_ENABLED" },
         }
     }
-    if std.sys.Env.var("DD_TAGS") is .Some(raw) {
-        let delim = if raw.contains(",") { "," } else { " " }
-        for tag in raw.split(delim) {
-            if !tag.trim().is_empty() { c.tags.push(tag.trim()) }
-        }
-    }
+}
+
+/// Read just the shared service identity and APM environment settings.
+pub fn Config.trace_from_env() -> Config needs { std.sys.Env } fails { Error } {
+    let c = identity_from_env()
+    trace_env(mut c)?
+    validate_tracing(c)?
+    c
+}
+
+/// Load Datadog environment variables. Explicit endpoint URLs win over port variables.
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { Error } {
+    let c = identity_from_env()
+    trace_env(mut c)?
+    stats_env(mut c)?
     c.validate()?
     c
 }

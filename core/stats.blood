@@ -11,11 +11,19 @@ pub struct Stats {
     priv max_packets: u64,
     priv origin_fields: str = "",
     priv queued: Vec<str> = [],
+    priv aggregate_limit: u64 = 0,
+    priv aggregates: Map<str, Aggregate> = Map.new(),
 }
 
 /// Start a reusable batch. Copies tagging and packet settings from the configuration.
 pub fn Stats.batch(config: Config) -> Stats fails { Error } {
     config.validate()?
+    Stats.for_dogstatsd(config)?
+}
+
+/// Construct an offline batch, validating only the fields used to encode DogStatsD records.
+pub fn Stats.for_dogstatsd(config: Config) -> Stats fails { Error } {
+    validate_stats(config)?
     Stats {
         prefix: config.namespace_prefix.clone(),
         tags: std.text.join(config.unified_tags(), ","),
@@ -35,9 +43,10 @@ pub fn Stats.discard(mut stats: Stats, count: u64) {
     stats.queued.drop_front(count)
 }
 
-/// Drop every pending packet and retain the batch configuration.
+/// Drop pending packets and aggregates and retain the batch configuration.
 pub fn Stats.clear(mut stats: Stats) {
     stats.queued.clear()
+    stats.aggregates.clear()
 }
 
 priv fn Stats.enqueue(mut stats: Stats, move line: str) fails { Error } {
@@ -105,7 +114,7 @@ priv fn Stats.append_tags(stats: Stats, mut line: str, tags: Vec<str>) fails { E
     line.push(stats.origin_fields)
 }
 
-/// Numeric observations for Stats.metric and Stats.packed. Sampling excludes gauges.
+/// Numeric DogStatsD observations.
 @derive(Copy)
 pub enum Metric {
     Count(i64),
@@ -159,15 +168,19 @@ priv fn Stats.header(stats: Stats, name: str) -> str fails { Error } {
     line
 }
 
+priv fn append_rate(mut line: str, rate: f64) {
+    if rate < 1.0 {
+        line.push("|@")
+        line.push_f64_shortest_compact(rate)
+    }
+}
+
 priv fn Stats.numeric_line(stats: Stats, name: str, metric: Metric, tags: Vec<str>, rate: f64) -> str fails { Error } {
     let line = stats.header(name)?
     metric.append_value(mut line)?
     line.push("|")
     line.push(metric.symbol())
-    if rate < 1.0 {
-        line.push("|@")
-        line.push_f64_shortest_compact(rate)
-    }
+    append_rate(mut line, rate)
     stats.append_tags(mut line, tags)?
     line
 }
@@ -222,12 +235,18 @@ pub fn Stats.since(mut stats: Stats, name: str, start_ns: u64, tags: Vec<str>) n
 
 /// Record one member of a set. The Agent counts unique members per flush interval.
 pub fn Stats.set(mut stats: Stats, name: str, member: str, tags: Vec<str>) fails { Error } {
+    let line = stats.set_line(name, member, tags, 1.0)?
+    stats.enqueue(move line)?
+}
+
+priv fn Stats.set_line(stats: Stats, name: str, member: str, tags: Vec<str>, rate: f64) -> str fails { Error } {
     let line = stats.header(name)?
     if member.is_empty() { fail .Invalid { detail: "empty DogStatsD set member" } }
     stats_field(mut line, "", member)?
     line.push("|s")
+    append_rate(mut line, rate)
     stats.append_tags(mut line, tags)?
-    stats.enqueue(move line)?
+    line
 }
 
 /// Randomly retain each count, histogram, distribution or timing with probability rate.
@@ -235,10 +254,36 @@ pub fn Stats.set(mut stats: Stats, name: str, member: str, tags: Vec<str>) fails
 /// A zero rate always drops and a rate of one always keeps, without reading randomness.
 pub fn Stats.sampled(mut stats: Stats, name: str, metric: Metric, tags: Vec<str>, rate: f64) -> bool
     needs { std.sys.Random } fails { Error } {
-    if metric is .Gauge(_) || !rate.is_finite() || rate < 0.0 || rate > 1.0 {
-        fail .Invalid { detail: "sampling requires a non-gauge metric and a rate in [0, 1]" }
+    if metric is .Gauge(_) {
+        fail .Invalid { detail: "sampling requires a non-gauge metric" }
     }
+    stats.sample_metric(name, metric, tags, rate)?
+}
+
+/// Sample any numeric metric, including a gauge, before putting it on the wire.
+pub fn Stats.sample_metric(mut stats: Stats, name: str, metric: Metric, tags: Vec<str>, rate: f64) -> bool
+    needs { std.sys.Random } fails { Error } {
+    validate_rate(rate)?
     let line = stats.numeric_line(name, metric, tags, rate)?
+    stats.enqueue_sampled(move line, rate)?
+}
+
+/// Sample a set member.
+pub fn Stats.sample_set(mut stats: Stats, name: str, member: str, tags: Vec<str>, rate: f64) -> bool
+    needs { std.sys.Random } fails { Error } {
+    validate_rate(rate)?
+    let line = stats.set_line(name, member, tags, rate)?
+    stats.enqueue_sampled(move line, rate)?
+}
+
+priv fn validate_rate(rate: f64) fails { Error } {
+    if !(rate >= 0.0 && rate <= 1.0) {
+        fail .Invalid { detail: "sampling rate must be in [0, 1]" }
+    }
+}
+
+priv fn Stats.enqueue_sampled(mut stats: Stats, move line: str, rate: f64) -> bool
+    needs { std.sys.Random } fails { Error } {
     if rate == 0.0 { return false }
     if rate < 1.0 {
         // Use a 53-bit uniform draw so the threshold is compared in [0, 1).
@@ -254,7 +299,9 @@ pub fn Stats.sampled(mut stats: Stats, name: str, metric: Metric, tags: Vec<str>
 
 /// Pack observations of a single kind into one DogStatsD v1.1 record. The record
 /// must fit in a packet. A mixed or empty group fails without queuing any values.
-pub fn Stats.packed(mut stats: Stats, name: str, values: Vec<Metric>, tags: Vec<str>) fails { Error } {
+pub fn Stats.packed(mut stats: Stats, name: str, values: Vec<Metric>, tags: Vec<str>, rate: f64 = 1.0) fails { Error } {
+    validate_rate(rate)?
+    if rate == 0.0 { fail .Invalid { detail: "packed observations require a positive rate" } }
     if values.is_empty() { fail .Invalid { detail: "empty DogStatsD value pack" } }
     let symbol = values[0].symbol()
     let line = stats.header(name)?
@@ -266,6 +313,7 @@ pub fn Stats.packed(mut stats: Stats, name: str, values: Vec<Metric>, tags: Vec<
     }
     line.push("|")
     line.push(symbol)
+    append_rate(mut line, rate)
     stats.append_tags(mut line, tags)?
     stats.enqueue(move line)?
 }
@@ -297,13 +345,14 @@ pub enum EventPriority { Normal, Low }
 @derive(Copy)
 pub enum AlertType { Info, Success, Warning, Error }
 
-/// The source comes from Config.source. A zero timestamp asks the Agent to set it.
+/// An empty source_type falls back to Config.source. A zero timestamp asks the Agent to set it.
 pub struct Event {
     pub title: str,
     pub text: str,
     pub timestamp: u64 = 0,
     pub hostname: str = "",
     pub aggregation_key: str = "",
+    pub source_type: str = "",
     pub priority: EventPriority = .Normal,
     pub alert_type: AlertType = .Info,
     pub tags: Vec<str> = [],
@@ -334,7 +383,7 @@ pub fn Stats.event(mut stats: Stats, event: Event) fails { Error } {
         .Normal => "|p:normal",
         .Low => "|p:low",
     })
-    stats_field(mut line, "|s:", stats.source)?
+    stats_field(mut line, "|s:", if event.source_type.is_empty() { stats.source.clone() } else { event.source_type.clone() })?
     line.push(match event.alert_type {
         .Info => "|t:info",
         .Success => "|t:success",
@@ -378,4 +427,93 @@ pub fn Stats.service_check(mut stats: Stats, check: ServiceCheck) fails { Error 
         stats_field(mut line, "|m:", text)?
     }
     stats.enqueue(move line)?
+}
+
+priv enum Aggregate {
+    Count { header: str, suffix: str, value: i64 },
+    Last(str),
+}
+
+priv fn Aggregate.line(item: Aggregate) -> str {
+    match item {
+        .Count { header, suffix, value } => "$header$value$suffix",
+        .Last(value) => value.clone(),
+    }
+}
+
+/// Bound the number of distinct pending count, gauge and set entries.
+/// Zero disables aggregation. Call this before recording observations.
+pub fn Stats.enable_aggregation(mut stats: Stats, max_entries: u64) fails { Error } {
+    if !stats.aggregates.is_empty() { fail .Invalid { detail: "flush aggregates before changing their limit" } }
+    stats.aggregate_limit = max_entries
+}
+
+pub fn Stats.pending_aggregates(stats: Stats) -> u64 { stats.aggregates.len() }
+
+priv fn Stats.store_aggregate(mut stats: Stats, move key: str, move item: Aggregate) fails { Error } {
+    if item.line().len() > stats.max_bytes {
+        fail .Invalid { detail: "DogStatsD aggregate exceeds max_packet_bytes" }
+    }
+    if stats.aggregates.len() >= stats.aggregate_limit && !stats.aggregates.contains(key) { fail .Full }
+    stats.aggregates.insert(move key, move item)
+}
+
+/// Aggregate full-rate counts and gauges by metric name, origin and tag set.
+pub fn Stats.aggregate_metric(mut stats: Stats, name: str, metric: Metric, tags: Vec<str>) fails { Error } {
+    if stats.aggregate_limit == 0 {
+        stats.metric(name, metric, tags)?
+        return
+    }
+    let ordered = tags.clone()
+    ordered.sort()
+    let header = stats.header(name)?
+    match metric {
+        .Count(delta) => {
+            let suffix = "|c"
+            stats.append_tags(mut suffix, ordered)?
+            let key = "c$header$suffix"
+            let value = if stats.aggregates.get_view(key) is .Some(.Count { value, .. }) { value } else { 0 }
+            if (delta > 0 && value > std.i64.MAX - delta) || (delta < 0 && value < std.i64.MIN - delta) {
+                fail .Invalid { detail: "DogStatsD aggregate count overflow" }
+            }
+            stats.store_aggregate(move key, .Count { header: move header, suffix: move suffix, value: value + delta })?
+        },
+        .Gauge(_) => {
+            let suffix = "|g"
+            stats.append_tags(mut suffix, ordered)?
+            let key = "g$header$suffix"
+            let line = move header
+            metric.append_value(mut line)?
+            line.push(suffix)
+            stats.store_aggregate(move key, .Last(move line))?
+        },
+        _ => stats.metric(name, metric, tags)?,
+    }
+}
+
+/// Keep each distinct full-rate set member once per aggregation window.
+pub fn Stats.aggregate_set(mut stats: Stats, name: str, member: str, tags: Vec<str>) fails { Error } {
+    if stats.aggregate_limit == 0 {
+        stats.set(name, member, tags)?
+        return
+    }
+    let ordered = tags.clone()
+    ordered.sort()
+    let line = stats.set_line(name, member, ordered, 1.0)?
+    stats.store_aggregate("s$line", .Last(move line))?
+}
+
+/// Move as many aggregates as will fit into the packet queue. The remainder
+/// stays pending and can be staged again after the queued packets are sent.
+pub fn Stats.stage_aggregates(mut stats: Stats) fails { Error } {
+    let keys = stats.aggregates.keys_view().to_vec()
+    for key in keys {
+        let .Some(item) = stats.aggregates.get_view(key) else { continue }
+        let line = item.line()
+        stats.enqueue(move line) catch {
+            Error.Full => return,
+            e => fail e,
+        }
+        let _ = stats.aggregates.remove(key)
+    }
 }

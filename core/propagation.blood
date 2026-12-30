@@ -368,3 +368,20 @@ pub fn extract_with(headers: Map<str, str>, style: Propagation, baggage: bool) -
 pub fn extract(headers: Map<str, str>) -> Option<Context> {
     extract_with(headers, .Both, true)
 }
+
+/// Read W3C baggage independently of the trace identity format.
+pub fn extract_baggage(headers: Map<str, str>) -> Map<str, str> {
+    let raw: Option<str> = .None
+    for name in headers.keys_view() {
+        if name.len() != 7 || std.text.ascii_lower_str(name) != "baggage" { continue }
+        let .Some(value) = headers.get_view(name) else { continue }
+        if raw.is_some() || value.len() > BAGGAGE_BYTES || !printable(value, true) { return Map.new() }
+        raw = .Some(value.to_owned())
+    }
+    parse_baggage(raw ?? "")
+}
+
+/// Encode baggage as the value of a W3C baggage header.
+pub fn Context.baggage_header(c: Context) -> str {
+    encode_baggage(c.baggage)
+}

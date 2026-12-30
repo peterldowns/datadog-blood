@@ -1,0 +1,210 @@
+/// A single-owner DogStatsD client with explicit buffering and delivery.
+namespace datadog.statsd
+
+/// An alternate transport receives one complete DogStatsD packet per call.
+/// Return success only after accepting the whole packet.
+pub service PacketSink {
+    fn write(packet: str) fails { datadog.Error };
+}
+
+@derive(Copy)
+pub struct Telemetry {
+    pub metrics: u64 = 0,
+    pub sampled_out: u64 = 0,
+    pub events: u64 = 0,
+    pub service_checks: u64 = 0,
+    pub packets_sent: u64 = 0,
+    pub flush_failures: u64 = 0,
+}
+
+@derive(Copy)
+priv enum Destination {
+    Udp(datadog.StatsUdp),
+    Custom,
+    Noop,
+}
+
+pub struct Client {
+    priv batch: datadog.Stats,
+    priv destination: Destination,
+    priv closed: bool = false,
+    priv totals: Telemetry = Telemetry {},
+}
+
+pub fn Client.start(config: datadog.Config) -> Client needs { std.sys.Dns } fails { datadog.Error } {
+    Client {
+        batch: datadog.Stats.for_dogstatsd(config)?,
+        destination: .Udp(datadog.StatsUdp.resolve(config)?),
+    }
+}
+
+pub fn Client.from_env() -> Client needs { std.sys.Env, std.sys.Dns } fails { datadog.Error } {
+    Client.start(datadog.Config.stats_from_env()?)?
+}
+
+/// Use the supplied PacketSink at flush time, without opening a UDP socket.
+pub fn Client.with_writer(config: datadog.Config) -> Client fails { datadog.Error } {
+    Client { batch: datadog.Stats.for_dogstatsd(config)?, destination: .Custom }
+}
+
+/// Discard observations without encoding or accessing the network.
+pub fn Client.noop() -> Client fails { datadog.Error } {
+    Client { batch: datadog.Stats.for_dogstatsd(datadog.Config {})?, destination: .Noop }
+}
+
+pub fn Client.is_closed(client: Client) -> bool { client.closed }
+
+pub fn Client.telemetry(client: Client) -> Telemetry { client.totals }
+
+/// Count aggregate entries waiting to be staged into packets.
+pub fn Client.pending_aggregates(client: Client) -> u64 { client.batch.pending_aggregates() }
+
+/// Enable bounded aggregation of full-rate counts, gauges and sets.
+pub fn Client.enable_aggregation(mut client: Client, max_entries: u64) fails { datadog.Error } {
+    check_open(client)?
+    client.batch.enable_aggregation(max_entries)?
+}
+
+pub fn Client.pending_packets(client: Client) -> u64 { client.batch.packets().len() }
+
+priv fn check_open(client: Client) fails { datadog.Error } {
+    if client.closed { fail .Closed }
+}
+
+/// Queue a numeric observation with an optional sampling probability.
+pub fn Client.metric(mut client: Client, name: str, value: datadog.Metric, tags: Vec<str> = [], rate: f64 = 1.0)
+    needs { std.sys.Random } fails { datadog.Error } {
+    check_open(client)?
+    if client.destination is .Noop { return }
+    let queued = if rate == 1.0 {
+        client.batch.aggregate_metric(name, value, tags)?
+        true
+    } else {
+        client.batch.sample_metric(name, value, tags, rate)?
+    }
+    client.totals.metrics += 1
+    if !queued { client.totals.sampled_out += 1 }
+}
+
+pub fn Client.set(mut client: Client, name: str, member: str, tags: Vec<str> = [], rate: f64 = 1.0)
+    needs { std.sys.Random } fails { datadog.Error } {
+    check_open(client)?
+    if client.destination is .Noop { return }
+    let queued = if rate == 1.0 {
+        client.batch.aggregate_set(name, member, tags)?
+        true
+    } else {
+        client.batch.sample_set(name, member, tags, rate)?
+    }
+    client.totals.metrics += 1
+    if !queued { client.totals.sampled_out += 1 }
+}
+
+pub fn Client.count_at(mut client: Client, name: str, value: i64, tags: Vec<str>, unix_seconds: u64)
+    fails { datadog.Error } {
+    check_open(client)?
+    if client.destination is .Noop { return }
+    client.batch.count_at(name, value, tags, unix_seconds)?
+    client.totals.metrics += 1
+}
+
+pub fn Client.gauge_at(mut client: Client, name: str, value: f64, tags: Vec<str>, unix_seconds: u64)
+    fails { datadog.Error } {
+    check_open(client)?
+    if client.destination is .Noop { return }
+    client.batch.gauge_at(name, value, tags, unix_seconds)?
+    client.totals.metrics += 1
+}
+
+/// Queue one record of caller-sampled observations, without a second sampling pass.
+pub fn Client.packed(mut client: Client, name: str, values: Vec<datadog.Metric>, tags: Vec<str> = [], rate: f64 = 1.0)
+    fails { datadog.Error } {
+    check_open(client)?
+    if client.destination is .Noop { return }
+    client.batch.packed(name, values, tags, rate)?
+    client.totals.metrics += values.len()
+}
+
+pub fn Client.event(mut client: Client, event: datadog.Event) fails { datadog.Error } {
+    check_open(client)?
+    if client.destination is .Noop { return }
+    client.batch.event(event)?
+    client.totals.events += 1
+}
+
+pub fn Client.service_check(mut client: Client, check: datadog.ServiceCheck) fails { datadog.Error } {
+    check_open(client)?
+    if client.destination is .Noop { return }
+    client.batch.service_check(check)?
+    client.totals.service_checks += 1
+}
+
+/// Change the origin metadata for subsequent records.
+pub fn Client.set_origin(mut client: Client, origin: datadog.StatsOrigin) fails { datadog.Error } {
+    check_open(client)?
+    if client.destination is .Noop { return }
+    client.batch.set_origin(origin)?
+}
+
+pub fn Client.flush(mut client: Client) needs { std.sys.Net } fails { datadog.Error } {
+    check_open(client)?
+    match client.destination {
+        .Udp(udp) => {
+            loop {
+                client.batch.stage_aggregates()?
+                let before = client.pending_packets()
+                let result = try udp.flush(mut client.batch)
+                client.totals.packets_sent += before - client.pending_packets()
+                if result is .Err(e) {
+                    client.totals.flush_failures += 1
+                    fail e
+                }
+                if client.pending_aggregates() == 0 { break }
+            }
+        },
+        .Custom => fail .Invalid { detail: "custom DogStatsD client requires flush_to or close_to" },
+        .Noop => (),
+    }
+}
+
+/// Discard the submitted prefix on failure. A later call retries the remaining packets.
+pub fn Client.flush_to(mut client: Client) needs { PacketSink } fails { datadog.Error } {
+    check_open(client)?
+    if client.destination is .Noop { return }
+    if !(client.destination is .Custom) { fail .Invalid { detail: "UDP client requires flush or close" } }
+    loop {
+        client.batch.stage_aggregates()?
+        send_packets(mut client)?
+        if client.pending_aggregates() == 0 { break }
+    }
+}
+
+priv fn send_packets(mut client: Client) needs { PacketSink } fails { datadog.Error } {
+    let sent: u64 = 0
+    defer {
+        client.batch.discard(sent)
+        client.totals.packets_sent += sent
+    }
+    for packet in client.batch.packets() {
+        PacketSink.write(packet) catch {
+            e => {
+                client.totals.flush_failures += 1
+                fail e
+            },
+        }
+        sent += 1
+    }
+}
+
+/// A failed close leaves the client open so the pending packets can be retried.
+pub fn Client.close(mut client: Client) needs { std.sys.Net } fails { datadog.Error } {
+    if client.closed { return }
+    client.flush()?
+    client.closed = true
+}
+
+pub fn Client.close_to(mut client: Client) needs { PacketSink } fails { datadog.Error } {
+    if client.closed { return }
+    client.flush_to()?
+    client.closed = true
+}

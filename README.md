@@ -18,7 +18,7 @@ From your application's package directory, set `repo` to the absolute path of th
 
 ```sh
 repo="/absolute/path/to/blood-datadog"
-blood pkg add "file://$repo" --name datadog --rev "$(git -C "$repo" rev-parse HEAD)" \
+blood pkg add "file://$repo" --name datadog --path core --rev "$(git -C "$repo" rev-parse HEAD)" \
   --caps Clock,Env,Net,Random,Stdio
 blood check
 ```

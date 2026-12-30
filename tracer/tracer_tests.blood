@@ -1,0 +1,106 @@
+namespace datadog.tracer
+
+test "memory tracer accepts only completed traces and preserves a full queue" {
+    provide { std.sys.Host } {
+        let tracer = Tracer.memory(datadog.Config { max_traces: 1 })
+        let .Some(trace) = tracer.trace("operation")? else {
+            assert false
+            return
+        }
+        let child = trace.child(0, "child")?
+        trace.finish()?
+        assert (try tracer.submit(trace)).is_err()
+        trace.finish(child)?
+        tracer.submit(trace)?
+        assert (try tracer.submit(trace)) is .Err(.Full)
+        tracer.stop()?
+        assert (try tracer.trace("after stop")) is .Err(.Closed)
+        let traces = tracer.take_traces()
+        assert traces.len() == 1
+        assert traces[0].span(child)?.name == "child"
+    }
+}
+
+test "disabled tracer bypasses DNS and returns no recording" {
+    provide { std.sys.Dns.Memory, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let tracer = Tracer.start(datadog.Config {
+            trace_url: "http://unknown.invalid:8126",
+            stats_url: "invalid stats URL",
+            trace_enabled: false,
+        })?
+        assert tracer.trace("operation")?.is_none()
+        assert tracer.pending_count() == 0
+    }
+}
+
+test "B3 single and multi headers round trip full trace IDs and baggage" {
+    let parent = datadog.Context {
+        trace_high: 0x1234,
+        trace_id: 0x5678,
+        span_id: 0x90ab,
+        priority: 2,
+    }
+    parent.baggage.insert("tenant", "a b")
+    let single = inject(parent, [.B3])
+    assert single.get("b3")? == "00000000000012340000000000005678-00000000000090ab-1"
+    let multi = inject(parent, [.B3Multi])
+    assert multi.get("x-b3-sampled")? == "1"
+    for headers in [move single, move multi] {
+        let .Some(extracted) = extract(headers, [.B3, .B3Multi]) else {
+            assert false
+            return
+        }
+        assert extracted.trace_hex() == parent.trace_hex()
+        assert extracted.span_id == parent.span_id
+        assert extracted.priority == 1
+        assert extracted.baggage.get("tenant")? == "a b"
+    }
+}
+
+test "extraction uses caller order and falls back after invalid identity" {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("B3", "0000000000000010-0000000000000020-0")
+    headers.insert("x-datadog-trace-id", "30")
+    headers.insert("x-datadog-parent-id", "40")
+    let .Some(b3) = extract(headers, [.B3, .Datadog]) else {
+        assert false
+        return
+    }
+    assert b3.trace_id == 16 && b3.span_id == 32 && b3.priority == 0
+    let .Some(dd) = extract(headers, [.Datadog, .B3]) else {
+        assert false
+        return
+    }
+    assert dd.trace_id == 30 && dd.span_id == 40
+    headers.insert("b3", "0000000000000030-0000000000000040-1")
+    assert extract(headers, [.B3]).is_none()
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let tracer = Tracer.memory(datadog.Config {}, Propagation { extract_formats: [.B3, .Datadog] })
+        let .Some(server) = tracer.incoming("request", headers)? else {
+            assert false
+            return
+        }
+        assert server.span()?.parent_id == 40
+        assert server.span()?.span_type == "web"
+    }
+}
+
+test "propagation styles recognize Go aliases and can carry baggage without a parent" {
+    let (formats, baggage) = parse_styles("B3, B3 single header, baggage")?
+    assert formats == [.B3Multi, .B3]
+    assert baggage
+    let (disabled, disabled_baggage) = parse_styles("none")?
+    assert disabled.is_empty() && !disabled_baggage
+    assert (try parse_styles("unknown")).is_err()
+    let headers: Map<str, str> = Map.new()
+    headers.insert("baggage", "user=example")
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let tracer = Tracer.memory(datadog.Config {}, Propagation { extract_formats: [] })
+        let .Some(trace) = tracer.incoming("request", headers)? else {
+            assert false
+            return
+        }
+        assert trace.span()?.parent_id == 0
+        assert trace.context()?.baggage.get("user")? == "example"
+    }
+}

@@ -11,9 +11,9 @@ test "only HTTP status codes with exactly three decimal digits parse" {
 test "Agent addresses respect per signal overrides with no network" {
     provide { std.sys.Dns.Memory } {
         let client = Client.start(Config { stats_url: "udp://[::1]:1234", trace_url: "http://127.0.0.2:2345/" })?
-        assert client.apm.text() == "127.0.0.2:2345"
+        assert client.apm.addr.text() == "127.0.0.2:2345"
         assert client.dogstatsd.text() == "[::1]:1234"
-        assert client.authority == "127.0.0.2:2345"
+        assert client.apm.authority == "127.0.0.2:2345"
         assert (try Client.start(Config { agent_host: "unknown.invalid" })).is_err()
     }
 }

@@ -22,15 +22,13 @@ pub fn Client.incoming(client: Client, name: str, headers: Map<str, str>) -> Tra
 pub fn Client.send_trace(client: Client, trace: Trace)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     if !client.config.trace_enabled { return }
-    post_traces(client, trace.payload()?, 1)?
+    post_traces(client.apm, trace.payload()?, 1)?
 }
 
 /// Send a batch in a single HTTP request. The caller retains ownership even on error.
 pub fn Client.send_traces(client: Client, traces: [Trace])
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
-    if !client.config.trace_enabled || traces.len() == 0 { return }
-    if traces.len() > client.config.max_traces { fail .Full }
-    post_traces(client, trace_payload(traces)?, traces.len())?
+    client.apm.send(traces)?
 }
 
 /// Clear the batch on success only. A timed-out request may already have reached the Agent.
@@ -38,4 +36,13 @@ pub fn Client.flush_traces(client: Client, mut traces: Vec<Trace>)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     client.send_traces(traces)?
     traces.clear()
+}
+
+
+/// Export completed traces through the standalone APM endpoint.
+pub fn TraceAgent.send(agent: TraceAgent, traces: [Trace])
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if !agent.enabled || traces.len() == 0 { return }
+    if traces.len() > agent.max_traces { fail .Full }
+    post_traces(agent, trace_payload(traces)?, traces.len())?
 }

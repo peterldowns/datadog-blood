@@ -1,0 +1,39 @@
+namespace datadog
+
+/// A resolved DogStatsD endpoint, independent of the APM exporter.
+@derive(Copy)
+pub struct StatsUdp {
+    priv addr: std.sys.SocketAddr,
+}
+
+pub fn StatsUdp.resolve(config: Config) -> StatsUdp needs { std.sys.Dns } fails { Error } {
+    StatsUdp { addr: resolve_agent(stats_endpoint(config)?)? }
+}
+
+/// Make a reusable batch with the client's application tags, namespace and packet limits.
+pub fn Client.stats(c: Client) -> Stats fails { Error } { Stats.batch(c.config)? }
+
+/// Send each packet once. On failure, discard only the successfully submitted prefix.
+pub fn Client.flush_stats(c: Client, mut stats: Stats) needs { std.sys.Net } fails { Error } {
+    let dest = StatsUdp { addr: c.dogstatsd }
+    loop {
+        stats.stage_aggregates()?
+        dest.flush(mut stats)?
+        if stats.pending_aggregates() == 0 { break }
+    }
+}
+
+/// Send staged packets. UDP success is local kernel acceptance, with no remote acknowledgment.
+pub fn StatsUdp.flush(dest: StatsUdp, mut stats: Stats) needs { std.sys.Net } fails { Error } {
+    if stats.packets().is_empty() { return }
+    let fd = std.sys.Net.socket(dest.addr.family(), .Datagram) catch { e => fail io_error("UDP socket", e) }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail io_error("UDP nonblocking", e) }
+    let sent: u64 = 0
+    defer stats.discard(sent)
+    for packet in stats.packets() {
+        let n = std.sys.Net.send_to(fd, dest.addr, packet) catch { e => fail io_error("DogStatsD send", e) }
+        if n != packet.len() { fail .Transport { detail: "short DogStatsD send" } }
+        sent += 1
+    }
+}

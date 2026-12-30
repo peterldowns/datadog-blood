@@ -31,7 +31,7 @@ pub fn Trace.resume(config: Config, name: str, parent: Context) -> Trace needs {
 }
 
 priv fn begin_trace(config: Config, name: str, move parent: Option<Context>) -> Trace needs { std.sys.Clock, std.sys.Random } fails { Error } {
-    config.validate()?
+    validate_tracing(config)?
     check_span_name(name)?
     let seed: Vec<u8> = std.sys.Random.bytes(8) ?? []
     if seed.len() != 8 { fail .Transport { detail: "could not seed trace IDs" } }
@@ -94,6 +94,14 @@ priv fn local_context(id: u64, start: i64, rate: f64) -> Context {
 /// Number of local spans, including the root and finished spans.
 pub fn Trace.len(t: Trace) -> u64 { t.spans.len() }
 
+/// Whether every local span has finished and the trace can be queued for export.
+pub fn Trace.is_finished(t: Trace) -> bool {
+    for span in t.spans {
+        if !span.finished { return false }
+    }
+    true
+}
+
 /// Datadog sampling priority (-1 user reject, 0 auto reject, 1 auto keep, 2 user keep).
 pub fn Trace.priority(t: Trace) -> i64 { t.root.priority }
 
@@ -118,6 +126,12 @@ pub fn Trace.child(mut t: Trace, parent: u64, name: str) -> u64 needs { std.sys.
     let child_span = new_span(name, t.spans[parent].service, id, t.spans[parent].span_id, std.sys.Clock.wall().ns, t.defaults)
     t.spans.push(move child_span)
     index
+}
+
+/// Replace baggage shared by the local spans. Outgoing encoders apply the W3C wire limits.
+pub fn Trace.set_baggage(mut t: Trace, move baggage: Map<str, str>) fails { Error } {
+    require_span_open(t, 0)?
+    t.root.baggage = move baggage
 }
 
 /// Snapshot IDs, priority, origin and propagation fields for one span, even after finish.

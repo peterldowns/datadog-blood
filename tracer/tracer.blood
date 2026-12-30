@@ -1,0 +1,93 @@
+/// A bounded manual tracer and in-memory collector for instrumentation tests.
+namespace datadog.tracer
+
+pub struct Tracer {
+    priv config: datadog.Config,
+    priv exporter: Option<datadog.TraceAgent>,
+    priv propagation: Propagation = Propagation {},
+    priv pending: Vec<datadog.Trace> = [],
+    priv closed: bool = false,
+}
+
+/// Resolve only the trace destination. Disabled tracing bypasses DNS and export.
+pub fn Tracer.start(config: datadog.Config, propagation: Propagation = Propagation {}) -> Tracer
+    needs { std.sys.Dns } fails { datadog.Error } {
+    Tracer {
+        config: config.clone(),
+        propagation: propagation.clone(),
+        exporter: .Some(datadog.TraceAgent.resolve(config)?),
+    }
+}
+
+pub fn Tracer.from_env() -> Tracer needs { std.sys.Env, std.sys.Dns } fails { datadog.Error } {
+    Tracer.start(datadog.Config.trace_from_env()?, Propagation.from_env()?)?
+}
+
+/// Collect finished traces in memory. Use take_traces to inspect the recorded spans.
+pub fn Tracer.memory(config: datadog.Config, propagation: Propagation = Propagation {}) -> Tracer {
+    Tracer { config: config.clone(), propagation: propagation.clone(), exporter: .None }
+}
+
+pub fn Tracer.is_closed(tracer: Tracer) -> bool { tracer.closed }
+
+pub fn Tracer.pending_count(tracer: Tracer) -> u64 { tracer.pending.len() }
+
+/// Start a trace or continue an extracted parent. Disabled tracing returns None.
+pub fn Tracer.trace(tracer: Tracer, name: str, parent: Option<datadog.Context> = .None) -> Option<datadog.Trace>
+    needs { std.sys.Clock, std.sys.Random } fails { datadog.Error } {
+    if tracer.closed { fail .Closed }
+    if !tracer.config.trace_enabled { return .None }
+    .Some(match parent {
+        .None => datadog.Trace.start(tracer.config, name)?,
+        .Some(ctx) => datadog.Trace.resume(tracer.config, name, ctx)?,
+    })
+}
+
+/// Inject the tracer's configured outgoing headers.
+pub fn Tracer.inject(tracer: Tracer, context: datadog.Context) -> Map<str, str> {
+    tracer.propagation.inject(context)
+}
+
+/// Make a server span using the tracer's configured extraction formats.
+pub fn Tracer.incoming(tracer: Tracer, name: str, headers: Map<str, str>)
+    -> Option<datadog.Trace> needs { std.sys.Clock, std.sys.Random } fails { datadog.Error } {
+    if tracer.closed { fail .Closed }
+    if !tracer.config.trace_enabled { return .None }
+    let parent = tracer.propagation.extract(headers)
+    let .Some(trace) = tracer.trace(name, parent)? else { return .None }
+    if parent.is_none() && tracer.propagation.extract_baggage {
+        trace.set_baggage(datadog.extract_baggage(headers))?
+    }
+    trace.span_type(0, "web")?
+    trace.tag(0, "span.kind", "server")?
+    .Some(move trace)
+}
+
+/// Queue a snapshot of a complete trace. Callers retain their trace if the queue is full.
+pub fn Tracer.submit(mut tracer: Tracer, trace: datadog.Trace) fails { datadog.Error } {
+    if tracer.closed { fail .Closed }
+    if !tracer.config.trace_enabled { return }
+    if !trace.is_finished() { fail .Invalid { detail: "cannot submit a trace with open spans" } }
+    if tracer.pending.len() >= tracer.config.max_traces { fail .Full }
+    tracer.pending.push(trace.clone())
+}
+
+/// Send queued traces to the Agent. A failure retains the batch for retry.
+pub fn Tracer.flush(mut tracer: Tracer) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { datadog.Error } {
+    if tracer.closed { fail .Closed }
+    let .Some(exporter) = tracer.exporter else { return }
+    exporter.send(tracer.pending.view_of())?
+    tracer.pending.clear()
+}
+
+/// Transfer pending traces to the caller for assertions or alternate delivery.
+pub fn Tracer.take_traces(mut tracer: Tracer) -> Vec<datadog.Trace> {
+    std.mem.replace(mut tracer.pending, [])
+}
+
+/// Flush before closing. A memory tracer retains its recordings for inspection.
+pub fn Tracer.stop(mut tracer: Tracer) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { datadog.Error } {
+    if tracer.closed { return }
+    tracer.flush()?
+    tracer.closed = true
+}
