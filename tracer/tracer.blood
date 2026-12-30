@@ -6,6 +6,9 @@ pub struct Tracer {
     priv exporter: Option<datadog.TraceAgent>,
     priv propagation: Propagation = Propagation {},
     priv pending: Vec<datadog.Trace> = [],
+    priv active_traces: Vec<ActiveTrace> = [],
+    priv active_spans: Vec<ActiveSpan> = [],
+    priv next_span: u64 = 1,
     priv closed: bool = false,
 }
 
@@ -63,13 +66,28 @@ pub fn Tracer.incoming(tracer: Tracer, name: str, headers: Map<str, str>)
     .Some(move trace)
 }
 
+priv fn buffered_traces(tracer: Tracer) -> u64 {
+    tracer.pending.len() + tracer.active_traces.len()
+}
+
 /// Queue a snapshot of a complete trace. Callers retain their trace if the queue is full.
 pub fn Tracer.submit(mut tracer: Tracer, trace: datadog.Trace) fails { datadog.Error } {
     if tracer.closed { fail .Closed }
     if !tracer.config.trace_enabled { return }
     if !trace.is_finished() { fail .Invalid { detail: "cannot submit a trace with open spans" } }
-    if tracer.pending.len() >= tracer.config.max_traces { fail .Full }
+    if buffered_traces(tracer) >= tracer.config.max_traces { fail .Full }
     tracer.pending.push(trace.clone())
+}
+
+/// Queue a complete batch together. Incomplete traces or insufficient space leave the queue untouched.
+pub fn Tracer.submit_batch(mut tracer: Tracer, traces: [datadog.Trace]) fails { datadog.Error } {
+    if tracer.closed { fail .Closed }
+    if !tracer.config.trace_enabled { return }
+    for trace in traces {
+        if !trace.is_finished() { fail .Invalid { detail: "cannot submit a trace with open spans" } }
+    }
+    if traces.len() > tracer.config.max_traces - buffered_traces(tracer) { fail .Full }
+    for trace in traces { tracer.pending.push(trace.clone()) }
 }
 
 /// Send queued traces to the Agent. A failure retains the batch for retry.
@@ -88,6 +106,7 @@ pub fn Tracer.take_traces(mut tracer: Tracer) -> Vec<datadog.Trace> {
 /// Flush before closing. A memory tracer retains its recordings for inspection.
 pub fn Tracer.stop(mut tracer: Tracer) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { datadog.Error } {
     if tracer.closed { return }
+    if !tracer.active_traces.is_empty() { fail .Invalid { detail: "finish active spans before stopping the tracer" } }
     tracer.flush()?
     tracer.closed = true
 }

@@ -1,0 +1,81 @@
+namespace datadog.statsd
+
+/// Manage the same client that is installed as datadog.Metrics.
+pub shareable service Control {
+    fn enable_aggregation(max_entries: u64) fails { datadog.Error };
+    fn set_origin(origin: datadog.StatsOrigin) fails { datadog.Error };
+    fn telemetry() -> Telemetry;
+    /// Send through the UDP destination. A failure preserves the unsent suffix.
+    fn flush() fails { datadog.Error };
+    /// Flush and close the client. Call this before leaving the scope.
+    fn close() fails { datadog.Error };
+    /// Drain one batch without sending. Repeat until empty to drain remaining aggregates.
+    fn take_packets() -> Vec<str> fails { datadog.Error };
+}
+
+priv fn lock_client(move client: Client) -> std.sync.Mutex<Client> {
+    std.sync.Mutex.new<Client>(move client)
+}
+
+priv fn release(move state: std.sync.Mutex<Client>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Provide an existing client as datadog.Metrics and expose its lifecycle through Control.
+pub layer Scope(move client: Client): datadog.Metrics, Control
+    needs { std.sys.Random, std.sys.Net } {
+    let state: std.sync.Mutex<Client> = lock_client(move client)
+    defer release(move state)
+
+    fn metric(name: str, value: datadog.Metric, tags: Vec<str>, rate: f64) fails { datadog.Error } {
+        state.with({ mut c => try c.metric(name, value, tags, rate) })?
+    }
+
+    fn set(name: str, member: str, tags: Vec<str>, rate: f64) fails { datadog.Error } {
+        state.with({ mut c => try c.set(name, member, tags, rate) })?
+    }
+
+    fn count_at(name: str, value: i64, tags: Vec<str>, unix_seconds: u64) fails { datadog.Error } {
+        state.with({ mut c => try c.count_at(name, value, tags, unix_seconds) })?
+    }
+
+    fn gauge_at(name: str, value: f64, tags: Vec<str>, unix_seconds: u64) fails { datadog.Error } {
+        state.with({ mut c => try c.gauge_at(name, value, tags, unix_seconds) })?
+    }
+
+    fn packed(name: str, values: Vec<datadog.Metric>, tags: Vec<str>, rate: f64) fails { datadog.Error } {
+        state.with({ mut c => try c.packed(name, values, tags, rate) })?
+    }
+
+    fn event(event: datadog.Event) fails { datadog.Error } {
+        state.with({ mut c => try c.event(event) })?
+    }
+
+    fn service_check(check: datadog.ServiceCheck) fails { datadog.Error } {
+        state.with({ mut c => try c.service_check(check) })?
+    }
+
+    fn enable_aggregation(max_entries: u64) fails { datadog.Error } {
+        state.with({ mut c => try c.enable_aggregation(max_entries) })?
+    }
+
+    fn set_origin(origin: datadog.StatsOrigin) fails { datadog.Error } {
+        state.with({ mut c => try c.set_origin(origin) })?
+    }
+
+    fn telemetry() -> Telemetry {
+        state.with({ c => c.telemetry() })
+    }
+
+    fn flush() fails { datadog.Error } {
+        state.with({ mut c => try c.flush() })?
+    }
+
+    fn close() fails { datadog.Error } {
+        state.with({ mut c => try c.close() })?
+    }
+
+    fn take_packets() -> Vec<str> fails { datadog.Error } {
+        state.with({ mut c => try take_packets(mut c) })?
+    }
+}

@@ -1,0 +1,64 @@
+/// Application-facing telemetry. Providers decide where finished traces and metrics go.
+namespace datadog
+
+pub shareable service Tracing {
+    /// Start a trace or continue a supplied parent. A disabled provider returns None.
+    fn trace(name: str, parent: Option<Context>) -> Option<Trace> fails { Error };
+    /// Start a server span using propagation headers from the incoming request.
+    fn incoming(name: str, headers: Map<str, str>) -> Option<Trace> fails { Error };
+    fn inject(context: Context) -> Map<str, str>;
+    /// Finish a span using the provider's clock.
+    fn finish(mut trace: Trace, index: u64) fails { Error };
+    /// Queue a completed trace for delivery.
+    fn submit(trace: Trace) fails { Error };
+    /// Queue related trace chunks together. A failed submission leaves the queue untouched.
+    fn submit_batch(traces: [Trace]) fails { Error };
+}
+
+pub shareable service Metrics {
+    fn metric(name: str, value: Metric, tags: Vec<str>, rate: f64) fails { Error };
+    fn set(name: str, member: str, tags: Vec<str>, rate: f64) fails { Error };
+    fn count_at(name: str, value: i64, tags: Vec<str>, unix_seconds: u64) fails { Error };
+    fn gauge_at(name: str, value: f64, tags: Vec<str>, unix_seconds: u64) fails { Error };
+    fn packed(name: str, values: Vec<Metric>, tags: Vec<str>, rate: f64) fails { Error };
+    fn event(event: Event) fails { Error };
+    fn service_check(check: ServiceCheck) fails { Error };
+}
+
+/// A handle to a span owned by the current provider. Finish it in the same scope.
+@derive(Copy)
+pub struct SpanHandle {
+    pub id: u64,
+}
+
+/// Scoped span recording. New operations use the current job's active span as their parent.
+pub shareable service Spans default Spans.Absent {
+    /// Whether a recorder is installed, even when its configuration disables tracing.
+    fn installed() -> bool;
+    fn current() -> Option<Context>;
+    fn begin(name: str) -> Option<SpanHandle> fails { Error };
+    fn begin_request(name: str, headers: Map<str, str>) -> Option<SpanHandle> fails { Error };
+    fn context(span: SpanHandle) -> Context fails { Error };
+    fn tag(span: SpanHandle, key: str, value: str) fails { Error };
+    /// Set or replace a tag on the current span. With no active span, this is a no-op.
+    fn tag_current(key: str, value: str) fails { Error };
+    fn error(span: SpanHandle, kind: str, message: str) fails { Error };
+    fn http(span: SpanHandle, method: str, route: str, status: u64) fails { Error };
+    fn sql(span: SpanHandle, system: str, resource: str) fails { Error };
+    /// Finish the handle returned by begin. None leaves the current span alone.
+    fn end(span: Option<SpanHandle>) fails { Error };
+}
+
+pub layer Spans.Absent: Spans {
+    fn installed() -> bool { false }
+    fn current() -> Option<Context> { .None }
+    fn begin(_name: str) -> Option<SpanHandle> { .None }
+    fn begin_request(_name: str, _headers: Map<str, str>) -> Option<SpanHandle> { .None }
+    fn context(_span: SpanHandle) -> Context fails { Error } { fail .Closed }
+    fn tag(_span: SpanHandle, _key: str, _value: str) {}
+    fn tag_current(_key: str, _value: str) {}
+    fn error(_span: SpanHandle, _kind: str, _message: str) {}
+    fn http(_span: SpanHandle, _method: str, _route: str, _status: u64) {}
+    fn sql(_span: SpanHandle, _system: str, _resource: str) {}
+    fn end(_span: Option<SpanHandle>) {}
+}

@@ -1,0 +1,43 @@
+namespace datadog.statsd
+
+priv fn count_lookup() needs { datadog.Metrics } fails { datadog.Error } {
+    datadog.Metrics.metric("lookup", .Count(1), ["result:hit"], 1.0)?
+}
+
+test "scoped metrics controls and application calls share the supplied UDP client" {
+    provide { std.sys.Host } {
+        let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        let client = Client.start(datadog.Config { stats_port: std.sys.Net.local_port(socket)? })?
+        client.enable_aggregation(10)?
+        provide { Scope(move client) } {
+            count_lookup()?
+            count_lookup()?
+            Control.close()?
+            assert Control.telemetry().packets_sent == 1
+            assert (try count_lookup()) is .Err(.Closed)
+        }
+        let data = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(socket, mut data, 1024)?
+        assert data.to_str()? == "lookup:2|c|#service:blood,source:blood,result:hit"
+    }
+}
+
+test "scoped metrics can be inspected without sending packets" {
+    provide { std.sys.Host } {
+        let client = Client.with_writer(datadog.Config { max_packets: 1, max_packet_bytes: 50 })?
+        provide { Scope(move client) } {
+            Control.enable_aggregation(2)?
+            count_lookup()?
+            datadog.Metrics.set("members", "notebook", [], 1.0)?
+            let first = Control.take_packets()?
+            let second = Control.take_packets()?
+            assert first.len() == 1 && second.len() == 1
+            assert Control.take_packets()?.is_empty()
+            let lookup = "lookup:1|c|#service:blood,source:blood,result:hit"
+            let members = "members:notebook|s|#service:blood,source:blood"
+            assert (first.contains(lookup) && second.contains(members))
+                || (second.contains(lookup) && first.contains(members))
+        }
+    }
+}

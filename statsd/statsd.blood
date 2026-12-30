@@ -208,3 +208,10 @@ pub fn Client.close_to(mut client: Client) needs { PacketSink } fails { datadog.
     client.flush_to()?
     client.closed = true
 }
+
+priv fn take_packets(mut client: Client) -> Vec<str> fails { datadog.Error } {
+    client.batch.stage_aggregates()?
+    let packets = client.batch.packets().to_vec()
+    client.batch.discard(packets.len())
+    move packets
+}

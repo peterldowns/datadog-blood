@@ -1,0 +1,25 @@
+namespace example.services
+
+priv fn record_lookup() needs { datadog.Spans, datadog.Metrics } fails { datadog.Error } {
+    let lookup = datadog.Spans.begin("catalog.lookup")?
+    defer datadog.Spans.end(lookup)?
+
+    datadog.Spans.tag_current("catalog.result", "hit")?
+    datadog.Metrics.metric("catalog.lookups", .Count(1), ["result:hit"], 1.0)?
+}
+
+pub fn main() fails { datadog.Error } {
+    provide { std.sys.Host } {
+        let tracer = datadog.tracer.Tracer.from_env()?
+        let metrics = datadog.statsd.Client.from_env()?
+        provide { datadog.tracer.Scope(move tracer), datadog.statsd.Scope(move metrics) } {
+            record_lookup()?
+            datadog.Metrics.service_check(datadog.ServiceCheck {
+                name: "catalog.ready",
+                status: .Ok,
+            })?
+            datadog.tracer.Control.stop()?
+            datadog.statsd.Control.close()?
+        }
+    }
+}

@@ -126,8 +126,12 @@ class AgentWireTest(unittest.TestCase):
 
 
 class WebTraceWireTest(unittest.TestCase):
-    def test_catalog_spans_and_export_failure(self):
-        with tempfile.TemporaryDirectory() as build, socket.socket() as agent:
+    def test_scoped_tracing_and_metrics_for_sqlite_requests(self):
+        with (
+            tempfile.TemporaryDirectory() as build,
+            socket.socket() as agent,
+            socket.socket(type=socket.SOCK_DGRAM) as metrics,
+        ):
             binary = Path(build) / "web"
             subprocess.run(
                 ["blood", "build", "--dev", "example.web.main", "-o", binary],
@@ -137,9 +141,12 @@ class WebTraceWireTest(unittest.TestCase):
             agent.bind(("127.0.0.1", 0))
             agent.listen()
             agent.settimeout(5)
+            metrics.bind(("127.0.0.1", 0))
+            metrics.settimeout(5)
             env = {k: v for k, v in os.environ.items() if not k.startswith("DD_")}
             env["BLOOD_WEB_PORT"] = "0"
             env["DD_TRACE_AGENT_PORT"] = str(agent.getsockname()[1])
+            env["DD_DOGSTATSD_PORT"] = str(metrics.getsockname()[1])
             with subprocess.Popen([binary], stderr=subprocess.PIPE, env=env) as proc:
                 try:
                     ready, _, _ = select.select([proc.stderr], [], [], 5)
@@ -150,7 +157,7 @@ class WebTraceWireTest(unittest.TestCase):
                     with ThreadPoolExecutor(max_workers=1) as pool:
                         trace_id = "000000000000007b00000000000001c8"
                         known = pool.submit(self.request, port, "/items/notebook?ignored=1", trace_id)
-                        (query,), (root, child) = self.receive(agent, 200)
+                        (root, child, query), = self.receive(agent, 200)
                         status, header, body = known.result(timeout=5)
                         self.assertEqual((status, header), (200, trace_id))
                         self.assertEqual(json.loads(body)["name"], "Pocket notebook")
@@ -166,7 +173,7 @@ class WebTraceWireTest(unittest.TestCase):
                         self.assertEqual(child["meta"]["catalog.result"], "hit")
                         self.assertEqual(query["parent_id"], child["span_id"])
                         self.assertEqual(query["trace_id"], root["trace_id"])
-                        self.assertEqual(query["meta"]["_dd.p.tid"], root["meta"]["_dd.p.tid"])
+                        self.assertEqual(root["meta"]["_dd.p.tid"], "000000000000007b")
                         self.assertEqual(query["name"], "sqlite.query")
                         self.assertEqual(query["type"], "sql")
                         self.assertEqual(
@@ -174,15 +181,31 @@ class WebTraceWireTest(unittest.TestCase):
                         )
                         self.assertEqual(query["meta"]["db.system"], "sqlite")
                         self.assertEqual(query["meta"]["db.operation"], "query")
+                        self.assertEqual(
+                            metrics.recv(4096),
+                            b"web.requests:1|c|#service:blood-web-example,env:bloodlang-sdk-sandbox,"
+                            b"source:blood,method:GET,route:/items/{sku},status:200",
+                        )
 
                         missing = pool.submit(self.request, port, "/items/unknown")
-                        (query,), (root, child) = self.receive(agent, 503)
+                        (root, child, query), = self.receive(agent, 503)
                         status, header, _ = missing.result(timeout=5)
                         self.assertEqual((status, header), (404, None))
                         self.assertEqual(root["meta"]["http.status_code"], "404")
                         self.assertEqual(child["meta"]["catalog.result"], "miss")
                         self.assertEqual(query["parent_id"], child["span_id"])
                         self.assertEqual(query["error"], 0)
+                        self.assertIn(b"route:/items/{sku},status:404", metrics.recv(4096))
+
+                        # The next successful flush retries the whole failed request.
+                        health = pool.submit(self.request, port, "/health")
+                        (retried_root, retried_child, retried_query), (health_root,) = self.receive(agent, 200)
+                        self.assertEqual((retried_root, retried_child, retried_query), (root, child, query))
+                        self.assertEqual(health_root["resource"], "GET /health")
+                        code, header, body = health.result(timeout=5)
+                        self.assertEqual((code, body), (200, b"ok\n"))
+                        self.assertIsNotNone(header)
+                        self.assertIn(b"route:/health,status:200", metrics.recv(4096))
                 finally:
                     proc.terminate()
                     try:

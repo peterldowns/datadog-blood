@@ -1,0 +1,119 @@
+namespace example.services
+
+test "scoped trace and metrics providers retain telemetry from concurrent jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tracer = datadog.tracer.Tracer.memory(datadog.Config {})
+        let metrics = datadog.statsd.Client.with_writer(datadog.Config {})?
+        provide { datadog.tracer.Scope(move tracer), datadog.statsd.Scope(move metrics) } {
+            datadog.statsd.Control.enable_aggregation(1)?
+            scope {
+                let first = fork { record_lookup()? }
+                let second = fork { record_lookup()? }
+                let first_result = std.tasks.Task.join(move first)
+                let second_result = std.tasks.Task.join(move second)
+                first_result?
+                second_result?
+            }
+            let traces = datadog.tracer.Control.take_traces()
+            assert traces.len() == 2
+            for trace in traces {
+                assert trace.is_finished()
+                let span = trace.span()?
+                assert span.name == "catalog.lookup"
+                assert span.meta.get("catalog.result")? == "hit"
+            }
+            assert traces[0].context()?.trace_id != traces[1].context()?.trace_id
+            assert datadog.statsd.Control.take_packets()? == [
+                "catalog.lookups:2|c|#service:blood,source:blood,result:hit",
+            ]
+        }
+    }
+}
+
+priv fn sql_operation() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("UPDATE catalog SET quantity = ?", [sql.int(7)])?
+}
+
+test "SQL starts its own trace without a parent and attaches inside an active span" {
+    provide { std.sys.Host } {
+        let config = datadog.Config {}
+        let tracer = datadog.tracer.Tracer.memory(config)
+        provide {
+            sql.Recorder(.Sqlite),
+            datadog.tracer.Scope(move tracer),
+            datadog.sql.Instrument(config, .Sqlite, .None),
+        } {
+            sql_operation()?
+            assert datadog.Spans.current().is_none()
+            let independent = datadog.tracer.Control.take_traces()
+            assert independent.len() == 1
+            assert independent[0].len() == 1
+            assert independent[0].span()?.parent_id == 0
+            assert independent[0].span()?.name == "sqlite.query"
+
+            let .Some(parent) = datadog.Spans.begin("catalog.lookup")? else {
+                assert false
+                return
+            }
+            let parent_context = datadog.Spans.context(parent)?
+            sql_operation()?
+            let .Some(current) = datadog.Spans.current() else {
+                assert false
+                return
+            }
+            assert current.span_id == parent_context.span_id
+            assert datadog.tracer.Control.take_traces().is_empty()
+            assert datadog.sql.Recorder.take_traces().is_empty()
+            datadog.Spans.end(.Some(parent))?
+            let traces = datadog.tracer.Control.take_traces()
+            assert traces.len() == 1
+            assert traces[0].len() == 2
+            assert traces[0].span(1)?.parent_id == parent_context.span_id
+            assert traces[0].span(1)?.name == "sqlite.query"
+            assert datadog.Spans.current().is_none()
+        }
+    }
+}
+
+priv fn run_active_job() needs { datadog.Spans } fails { datadog.Error } {
+    let .Some(root) = datadog.Spans.begin("worker")? else {
+        assert false
+        return
+    }
+    let .Some(child) = datadog.Spans.begin("worker.child")? else {
+        assert false
+        return
+    }
+    datadog.Spans.end(.Some(child))?
+    datadog.Spans.end(.Some(root))?
+}
+
+test "active parents do not leak between jobs sharing a tracer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tracer = datadog.tracer.Tracer.memory(datadog.Config {})
+        provide { datadog.tracer.Scope(move tracer) } {
+            let .Some(main_span) = datadog.Spans.begin("main")? else {
+                assert false
+                return
+            }
+            scope {
+                let first = fork { run_active_job()? }
+                let second = fork { run_active_job()? }
+                let first_result = std.tasks.Task.join(move first)
+                let second_result = std.tasks.Task.join(move second)
+                first_result?
+                second_result?
+            }
+            let traces = datadog.tracer.Control.take_traces()
+            assert traces.len() == 2
+            for trace in traces {
+                assert trace.len() == 2
+                assert trace.span()?.parent_id == 0
+                assert trace.span(1)?.parent_id == trace.span()?.span_id
+            }
+            assert traces[0].context()?.trace_id != traces[1].context()?.trace_id
+            datadog.Spans.end(.Some(main_span))?
+            assert datadog.tracer.Control.take_traces().len() == 1
+        }
+    }
+}

@@ -2,32 +2,52 @@
 
 Datadog for Blood is a native SDK for tracing requests and database queries, posting DogStatsD metrics, and correlating application logs. When a request is slow, you can follow it from the HTTP handler to the query it ran, then open the logs for that same request. The SDK sends traces and metrics to the Datadog Agent and writes correlated logs as JSON.
 
-[Install](#install) · [Run the demo](#quickstart-run-the-web-demo) · [API overview](#api-overview) · [Common use cases](#common-use-cases) · [Configuration](#configuration)
+[Quickstart](#quickstart) · [Install](#install) · [API overview](#api-overview) · [Common use cases](#common-use-cases) · [Web demo](#web-demo-trace-an-http-request-and-its-sql-query) · [Configuration](#configuration)
 
-## Quickstart: run the web demo
+## Quickstart
 
-Use **Blood 0.0.26** and **Clang 16+**. Start a local Datadog Agent with APM enabled at `127.0.0.1:8126` and configure the API key on the Agent. [Agent setup](docs/agent.md)
+This example records a tagged catalog lookup span, increments a DogStatsD counter, and reports a service check. Application code declares the telemetry it needs. `main` provides the clients and flushes them before exit. [Runnable example](examples/services.blood)
 
-From the repository root, start the server.
+```blood
+namespace example.services
+
+priv fn record_lookup() needs { datadog.Spans, datadog.Metrics } fails { datadog.Error } {
+    let lookup = datadog.Spans.begin("catalog.lookup")?
+    defer datadog.Spans.end(lookup)?
+
+    datadog.Spans.tag_current("catalog.result", "hit")?
+    datadog.Metrics.metric("catalog.lookups", .Count(1), ["result:hit"], 1.0)?
+}
+
+pub fn main() fails { datadog.Error } {
+    provide { std.sys.Host } {
+        let tracer = datadog.tracer.Tracer.from_env()?
+        let metrics = datadog.statsd.Client.from_env()?
+        provide { datadog.tracer.Scope(move tracer), datadog.statsd.Scope(move metrics) } {
+            record_lookup()?
+            datadog.Metrics.service_check(datadog.ServiceCheck {
+                name: "catalog.ready",
+                status: .Ok,
+            })?
+            datadog.tracer.Control.stop()?
+            datadog.statsd.Control.close()?
+        }
+    }
+}
+```
+
+Use **Blood 0.0.26** and **Clang 16+**. Configure the API key on a local Datadog Agent with APM on TCP `8126` and DogStatsD on UDP `8125`. [Agent setup](docs/agent.md)
+
+Run the example from the repository root.
 
 ```sh
 blood pkg fetch
-DD_SERVICE=blood-web-example DD_ENV=bloodlang-sdk-sandbox blood --frozen run example.web.main
+DD_SERVICE=blood-services-example DD_ENV=bloodlang-sdk-sandbox blood --frozen run example.services.main
 ```
 
-In a second terminal, run the smoke script.
+Look for `catalog.lookup` in Trace Explorer, `catalog.lookups` in Metrics Explorer, and `catalog.ready` in Check Summary. [Datadog Check Summary](https://docs.datadoghq.com/monitors/manage/check_summary/)
 
-```sh
-./examples/hit-web.sh
-```
-
-The script sends four requests and prints the trace IDs accepted by the Agent. In Datadog Trace Explorer, use **Live Search** with `service:blood-web-example env:bloodlang-sdk-sandbox`. Open an item request and follow `http.request` → `catalog.lookup` → `sqlite.query`. The query resource shows `SELECT sku, name, category FROM items WHERE sku = ?` with the placeholder intact.
-
-[![Datadog waterfall for a 404 item request, showing the HTTP handler, catalog lookup, and parameterized SQLite query](assets/ingested-trace.png)](assets/ingested-trace.png)
-
-*Even a missing item gets a full trace. Datadog shows the 404 response, the catalog lookup, and the SQLite query with its `?` placeholder.*
-
-The server listens at `http://127.0.0.1:8080`. Set `BLOOD_WEB_PORT` to change the listener and `DD_TRACE_AGENT_URL` to change the trace destination. The [server source](examples/web.blood) shows how the request handler and SQL middleware share trace context.
+`Spans.begin` makes the span current for the job, so `tag_current` can add details from a helper farther down the call stack. For tests, use `Tracer.memory` and `Client.with_writer` to inspect the trace and packets locally.
 
 ## Install
 
@@ -107,11 +127,34 @@ Use `metrics.event` for an event with a title, text, and tags. Long-running proc
 
 ### Trace database calls
 
-Wrap your existing `sql.Db` adapter with `datadog.sql.Instrument`. Pass the current span context so statements appear as children of the work that triggered them. Drain `datadog.sql.Recorder.take_traces()` before leaving the scope and send those traces with the request spans.
+Provide `datadog.sql.Instrument` alongside your existing `sql.Db` adapter and a tracer scope. Your data-access functions still need only `sql.Db`. Queries become children of the current span, or start their own trace when the job has no active span. The tracer sends the completed traces together with your other spans.
 
 The SQL layer uses operation names as resources by default. If your statements are parameterized and you want to see their text in Datadog, call `datadog.sql.Recorder.set_statement_resources(true)` inside the scope. Bound parameters stay out of the trace. [SQL guide and working example](docs/sql.md)
 
 The [full telemetry example](examples/main.blood) ties traces, logs, metrics, an event, and a service check together. Run it with `blood --frozen run example.main`.
+
+## Web demo: trace an HTTP request and its SQL query
+
+For a full request path, run the SQLite-backed server against the same Agent.
+
+```sh
+blood pkg fetch
+DD_SERVICE=blood-web-example DD_ENV=bloodlang-sdk-sandbox blood --frozen run example.web.main
+```
+
+In a second terminal, run the smoke script.
+
+```sh
+./examples/hit-web.sh
+```
+
+The script sends four requests and prints the trace IDs accepted by the Agent. In Datadog Trace Explorer, use **Live Search** with `service:blood-web-example env:bloodlang-sdk-sandbox`. Open an item request and follow `http.request` → `catalog.lookup` → `sqlite.query`. The query resource shows `SELECT sku, name, category FROM items WHERE sku = ?` with the placeholder intact.
+
+[![Datadog waterfall for a 404 item request, showing the HTTP handler, catalog lookup, and parameterized SQLite query](assets/ingested-trace.png)](assets/ingested-trace.png)
+
+*Even a missing item gets a full trace. Datadog shows the 404 response, the catalog lookup, and the SQLite query with its `?` placeholder.*
+
+The server listens at `http://127.0.0.1:8080`. It uses the scoped `Tracing` and `Metrics` services and sends a `web.requests` DogStatsD counter tagged by method, route, and status. Set `BLOOD_WEB_PORT` to change the listener, `DD_TRACE_AGENT_URL` to change the trace destination, or `DD_DOGSTATSD_URL` to direct metrics to another receiver. The [server source](examples/web.blood) shows how the router dispatches to an endpoint and how the catalog service traces the SQLite call.
 
 ## Configuration
 

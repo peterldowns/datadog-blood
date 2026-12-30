@@ -3,7 +3,7 @@ namespace datadog.sql
 test "SQL spans keep operation labels and error categories while forwarding original arguments" {
     let config = datadog.Config { service: "inventory" }
     let parent = datadog.Context { trace_high: 0x1234, trace_id: 0x5678, span_id: 0x90ab, priority: 2 }
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Postgres), Instrument(config, .Postgres, .Some(parent.clone())) } {
+    provide { datadog.Spans.Absent, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Postgres), Instrument(config, .Postgres, .Some(parent.clone())) } {
         let statement: str = "SELECT 'private-literal' WHERE name = $1 -- private-comment"
         let params: Vec<sql.Val> = [sql.text("private-parameter")]
         let error = sql.Error.Syntax { at: 27 }
@@ -52,7 +52,7 @@ priv layer CheckedBatch: sql.Db needs { sql.Db } {
 }
 
 test "SQL instrumentation preserves prepared IDs and delegates entire batches including empty ones" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Sqlite), CheckedBatch, Instrument(datadog.Config {}, .Sqlite, .None) } {
+    provide { datadog.Spans.Absent, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Sqlite), CheckedBatch, Instrument(datadog.Config {}, .Sqlite, .None) } {
         let rows = sql.Rows { columns: ["stock"], items: [] }
         sql.RecorderCtrl.push_rows(rows)
         let out = sql.Db.run(.In(9), .Returning, "UPDATE products SET stock = 3 RETURNING stock", [], 80)?
@@ -83,7 +83,7 @@ priv fn check_nested_savepoints(tx_id: u64) needs { sql.Db } fails { sql.Error }
 }
 
 test "SQL instrumentation delegates transactions and lets nested InTx coordinate savepoints" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Sqlite), Instrument(datadog.Config {}, .Sqlite, .None) } {
+    provide { datadog.Spans.Absent, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Sqlite), Instrument(datadog.Config {}, .Sqlite, .None) } {
         sql.RecorderCtrl.push_foreign_keys_prior(.Off)
         let (id, prior) = sql.Db.begin_with_foreign_keys(.On)?
         assert prior == .Off
@@ -113,7 +113,7 @@ test "SQL instrumentation delegates transactions and lets nested InTx coordinate
 }
 
 test "SQL never fails because instrumentation is disabled, full, or given invalid configuration" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Sqlite) } {
+    provide { datadog.Spans.Absent, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Sqlite) } {
         provide { Instrument(datadog.Config { trace_enabled: false }, .Sqlite, .None) } {
             assert sql.exec("DELETE FROM queue", [])? == 0
             assert Recorder.take_traces().is_empty()
@@ -139,7 +139,7 @@ test "SQL never fails because instrumentation is disabled, full, or given invali
 }
 
 test "SQL statement resources retain placeholders and exclude bound arguments" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Sqlite), Instrument(datadog.Config {}, .Sqlite, .None) } {
+    provide { datadog.Spans.Absent, std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.Recorder(.Sqlite), Instrument(datadog.Config {}, .Sqlite, .None) } {
         let statement = "UPDATE items SET name = ? WHERE sku = ?"
         Recorder.set_statement_resources(true)
         let _ = sql.exec(statement, [sql.text("parameter-name"), sql.text("parameter-sku")])?

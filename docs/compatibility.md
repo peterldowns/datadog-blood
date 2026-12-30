@@ -24,6 +24,8 @@ The client aggregates full-rate counts, gauges and sets until the next explicit 
 
 `Client.with_writer(config)?` pairs with a caller-provided `PacketSink` and `flush_to` or `close_to`. The client retains unsent packets after a writer error. The caller owns the writer and its lifetime. `Client.noop()?` discards observations before encoding. `telemetry()` reports observation and write counts to the caller.
 
+For a scoped client, install an existing `Client` with `datadog.statsd.Scope(move client)`. Application functions can then declare `needs { datadog.Metrics }`. `datadog.statsd.Control` configures, flushes, and closes that same client. For offline or alternate delivery, construct the client with `Client.with_writer` and use `Control.take_packets()` to drain one staged batch at a time. The explicit client API also supports `flush_to` and `close_to` with a `PacketSink`.
+
 ## Manual tracer
 
 Install `datadog` from `core/` and `datadog.tracer` from `tracer/` at the same revision.
@@ -47,6 +49,8 @@ pub fn main() fails { datadog.Error } {
 Use `tracer.incoming(name, headers)?` to continue a request and `tracer.inject(context)` to propagate an outgoing parent. `DD_TRACE_PROPAGATION_STYLE` sets the common formats, and `DD_TRACE_PROPAGATION_STYLE_EXTRACT` and `DD_TRACE_PROPAGATION_STYLE_INJECT` override each direction. Formats include `datadog`, `tracecontext`, `baggage`, `b3` or `b3multi` for B3 multi-header, and `b3 single header` for B3 single-header. Use `none` to disable propagation in a direction. Extraction uses the first valid parent in the configured order. Baggage can travel independently of the parent.
 
 Call `flush` during operation or `stop` at shutdown. The tracer keeps the queued batch after a failed Agent request. `take_traces` transfers the queue to the caller, including when an oversized batch needs to be split. `Tracer.memory(config)` shares the manual span API and collects finished traces for assertions via `take_traces`.
+
+Install an existing `Tracer` with `datadog.tracer.Scope(move tracer)` to use `needs { datadog.Tracing }` in application functions. The provider handles creation, propagation, and span timing. The caller retains the span and parent context. `datadog.tracer.Control` manages export, shutdown, and draining memory recordings. The same scope provides `datadog.Spans` for execution-scoped parenting. Start a request with `Spans.begin_request` or start an operation with `Spans.begin`, then finish the handle with `Spans.end`. Call `Spans.tag_current(key, value)` to update the current span without passing a handle. This is a no-op when no span is active. Instrumented SQL calls follow that same current span. [Scoped tracing and metrics example](../examples/services.blood)
 
 ## Upstream coverage
 

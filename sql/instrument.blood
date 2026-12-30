@@ -10,6 +10,11 @@ pub service Recorder {
     fn set_statement_resources(enabled: bool);
 }
 
+priv enum Observation {
+    Scoped(datadog.SpanHandle),
+    Standalone(datadog.Trace),
+}
+
 priv struct Recording {
     pending: Vec<datadog.Trace> = [],
     in_flight: u64 = 0,
@@ -43,9 +48,25 @@ priv fn new_trace(config: datadog.Config, system: str, parent: Option<datadog.Co
 }
 
 priv fn start(state: std.sync.Mutex<Recording>, config: datadog.Config, system: str,
-    parent: Option<datadog.Context>, operation: str, statement: str = "") -> Option<datadog.Trace>
-    needs { std.sys.Clock, std.sys.Random } {
+    parent: Option<datadog.Context>, operation: str, statement: str = "") -> Option<Observation>
+    needs { std.sys.Clock, std.sys.Random, datadog.Spans } {
     if !config.trace_enabled { return .None }
+    if parent.is_none() && datadog.Spans.installed() {
+        let use_statement = state.with({ recording => recording.statement_resources })
+        let label = if use_statement && !statement.is_empty() { statement.clone() } else { operation.clone() }
+        let active = match try datadog.Spans.begin("$system.query") {
+            .Ok(span) => span,
+            .Err(_) => {
+                count_drop(state)
+                return .None
+            },
+        }
+        let .Some(span) = active else { return .None }
+        datadog.Spans.sql(span, system, label) ?? ()
+        datadog.Spans.tag(span, "component", "sql") ?? ()
+        datadog.Spans.tag(span, "db.operation", operation) ?? ()
+        return .Some(.Scoped(span))
+    }
     let reserved = state.with({ (mut recording: Recording) -> Option<bool> =>
         if recording.pending.len() + recording.in_flight >= config.max_traces {
             recording.dropped = recording.dropped.saturating_add(1)
@@ -59,12 +80,18 @@ priv fn start(state: std.sync.Mutex<Recording>, config: datadog.Config, system: 
 
     let label = if use_statement && !statement.is_empty() { statement.clone() } else { operation.clone() }
     match try new_trace(config, system, parent, operation, label) {
-        .Ok(trace) => .Some(move trace),
+        .Ok(trace) => .Some(.Standalone(move trace)),
         .Err(_) => {
             discard_slot(state)
             .None
         },
     }
+}
+
+priv fn count_drop(state: std.sync.Mutex<Recording>) {
+    state.with({ (mut recording: Recording) -> () =>
+        recording.dropped = recording.dropped.saturating_add(1)
+    })
 }
 
 priv fn discard_slot(state: std.sync.Mutex<Recording>) {
@@ -97,18 +124,27 @@ priv fn finish(mut trace: datadog.Trace, error: Option<sql.Error>) needs { std.s
     trace.finish()?
 }
 
-priv fn complete<T>(state: std.sync.Mutex<Recording>, move span: Option<datadog.Trace>, move outcome: Result<T, sql.Error>)
-    -> T needs { std.sys.Clock } fails { sql.Error } {
-    if move span is .Some(trace) {
-        let error: Option<sql.Error> = match outcome { .Ok(_) => .None, .Err(err) => .Some(err) }
-        if (try finish(mut trace, error)).is_err() {
-            discard_slot(state)
-        } else {
-            state.with({ (mut recording: Recording) -> () =>
-                recording.in_flight -= 1
-                recording.pending.push(move trace)
-            })
-        }
+priv fn complete<T>(state: std.sync.Mutex<Recording>, move span: Option<Observation>, move outcome: Result<T, sql.Error>)
+    -> T needs { std.sys.Clock, datadog.Spans } fails { sql.Error } {
+    match move span {
+        .None => (),
+        .Some(.Scoped(handle)) => {
+            if outcome is .Err(err) {
+                datadog.Spans.error(handle, error_kind(err), "database operation failed") ?? ()
+            }
+            if (try datadog.Spans.end(.Some(handle))).is_err() { count_drop(state) }
+        },
+        .Some(.Standalone(trace)) => {
+            let error: Option<sql.Error> = match outcome { .Ok(_) => .None, .Err(err) => .Some(err) }
+            if (try finish(mut trace, error)).is_err() {
+                discard_slot(state)
+            } else {
+                state.with({ (mut recording: Recording) -> () =>
+                    recording.in_flight -= 1
+                    recording.pending.push(move trace)
+                })
+            }
+        },
     }
     (move outcome)?
 }
@@ -116,7 +152,7 @@ priv fn complete<T>(state: std.sync.Mutex<Recording>, move span: Option<datadog.
 /// Trace operations against the enclosing Db. Opt in to sending the SQL passed to single-statement execution.
 /// Put `Instrument` outside the scope of `sql.InTx` so the transaction layers can communicate.
 pub layer Instrument(config: datadog.Config, dialect: sql.Dialect, parent: Option<datadog.Context>): sql.Db, Recorder
-    needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    needs { sql.Db, std.sys.Clock, std.sys.Random, datadog.Spans } {
     let system: str = system_name(dialect)
     let state: std.sync.Mutex<Recording> = std.sync.Mutex.new<Recording>(Recording {})
     defer close_recording(move state)

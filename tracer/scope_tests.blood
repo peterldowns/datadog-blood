@@ -1,0 +1,97 @@
+namespace datadog.tracer
+
+priv fn trace_request(headers: Map<str, str>) -> Option<datadog.Context>
+    needs { datadog.Tracing } fails { datadog.Error } {
+    let .Some(trace) = datadog.Tracing.incoming("request", headers)? else { return .None }
+    assert (try datadog.Tracing.submit(trace)) is .Err(.Invalid { .. })
+    datadog.Tracing.finish(mut trace, 0)?
+    datadog.Tracing.submit(trace)?
+    .Some(trace.context()?)
+}
+
+test "scoped tracing propagates an incoming parent and records finished spans" {
+    provide { std.sys.Host } {
+        let tracer = Tracer.memory(datadog.Config { max_traces: 1 })
+        let parent = datadog.Context { trace_id: 3, span_id: 5 }
+        provide { Scope(move tracer) } {
+            let context = trace_request(datadog.Tracing.inject(parent))?
+            assert context.is_some()
+            assert (try trace_request(parent.inject())) is .Err(.Full)
+            Control.flush()?
+            let traces = Control.take_traces()
+            assert traces.len() == 1
+            let span = traces[0].span()?
+            assert span.parent_id == parent.span_id
+            assert span.span_type == "web"
+            assert traces[0].is_finished()
+            Control.stop()?
+            assert (try datadog.Tracing.trace("closed", .None)) is .Err(.Closed)
+        }
+    }
+}
+
+test "disabled scoped tracing returns no trace to application code" {
+    provide { std.sys.Host } {
+        let tracer = Tracer.memory(datadog.Config { trace_enabled: false })
+        provide { Scope(move tracer) } {
+            assert datadog.Tracing.trace("ignored", .None)?.is_none()
+            assert Control.take_traces().is_empty()
+        }
+    }
+}
+
+test "batch submission rejects partial requests without staging any spans" {
+    provide { std.sys.Host } {
+        let tracer = Tracer.memory(datadog.Config { max_traces: 2 })
+        provide { Scope(move tracer) } {
+            let .Some(root) = datadog.Tracing.trace("request", .None)? else {
+                assert false
+                return
+            }
+            let .Some(query) = datadog.Tracing.trace("query", .Some(root.context()?))? else {
+                assert false
+                return
+            }
+            datadog.Tracing.finish(mut root, 0)?
+            assert (try datadog.Tracing.submit_batch([root.clone(), query.clone()])) is .Err(.Invalid { .. })
+            assert Control.take_traces().is_empty()
+            datadog.Tracing.finish(mut query, 0)?
+            datadog.Tracing.submit(root)?
+            assert (try datadog.Tracing.submit_batch([root.clone(), query.clone()])) is .Err(.Full)
+            assert Control.take_traces().len() == 1
+            datadog.Tracing.submit_batch([move root, move query])?
+            assert Control.take_traces().len() == 2
+        }
+    }
+}
+
+test "tag_current updates the innermost span and restores its parent when the span ends" {
+    provide { std.sys.Host } {
+        let tracer = Tracer.memory(datadog.Config {})
+        provide { Scope(move tracer) } {
+            datadog.Spans.tag_current("", "ignored without a span")?
+            let .Some(parent) = datadog.Spans.begin("request")? else {
+                assert false
+                return
+            }
+            datadog.Spans.tag_current("catalog.result", "pending")?
+            let .Some(child) = datadog.Spans.begin("catalog.lookup")? else {
+                assert false
+                return
+            }
+            datadog.Spans.end(.None)?
+            datadog.Spans.tag_current("catalog.result", "miss")?
+            datadog.Spans.tag_current("catalog.result", "hit")?
+            assert (try datadog.Spans.tag_current("", "invalid")) is .Err(.Invalid { .. })
+            datadog.Spans.end(.Some(child))?
+            datadog.Spans.tag_current("catalog.result", "served")?
+            datadog.Spans.end(.Some(parent))?
+            datadog.Spans.tag_current("", "ignored after the span ends")?
+
+            let traces = Control.take_traces()
+            assert traces.len() == 1
+            assert traces[0].span(0)?.meta.get("catalog.result")? == "served"
+            assert traces[0].span(1)?.meta.get("catalog.result")? == "hit"
+        }
+    }
+}

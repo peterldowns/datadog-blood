@@ -1,0 +1,95 @@
+namespace datadog.tracer
+
+priv struct ActiveTrace {
+    trace: datadog.Trace,
+    open: u64 = 1,
+}
+
+@derive(Copy)
+priv struct ActiveSpan {
+    id: u64,
+    group: u64,
+    index: u64,
+    job: u64,
+    thread: u64,
+}
+
+priv fn span_position(tracer: Tracer, handle: datadog.SpanHandle) -> u64 fails { datadog.Error } {
+    for i in 0..tracer.active_spans.len() {
+        if tracer.active_spans[i].id == handle.id { return i }
+    }
+    fail .Closed
+}
+
+priv fn active_span(tracer: Tracer) -> Option<ActiveSpan> {
+    let job = std.tasks.job_id()
+    let thread = std.perf.thread_id()
+    for i in 0..tracer.active_spans.len() {
+        let span = tracer.active_spans[tracer.active_spans.len() - 1 - i]
+        if job == span.job && (job != 0 || span.thread == thread) { return .Some(span) }
+    }
+    .None
+}
+
+priv fn active_context(tracer: Tracer) -> Option<datadog.Context> {
+    let span = active_span(tracer)?
+    (try tracer.active_traces[span.group].trace.context(span.index)).ok()
+}
+
+priv fn register_span(mut tracer: Tracer, group: u64, index: u64) -> datadog.SpanHandle {
+    let id = tracer.next_span
+    tracer.next_span += 1
+    tracer.active_spans.push(ActiveSpan { id, group, index, job: std.tasks.job_id(), thread: std.perf.thread_id() })
+    datadog.SpanHandle { id }
+}
+
+priv fn available_slot(tracer: Tracer) fails { datadog.Error } {
+    if tracer.closed { fail .Closed }
+    if tracer.next_span == std.u64.MAX { fail .Full }
+}
+
+priv fn add_active_trace(mut tracer: Tracer, move trace: datadog.Trace) -> datadog.SpanHandle {
+    let group = tracer.active_traces.len()
+    tracer.active_traces.push(ActiveTrace { trace: move trace })
+    register_span(mut tracer, group, 0)
+}
+
+priv fn begin_active(mut tracer: Tracer, name: str) -> Option<datadog.SpanHandle>
+    needs { std.sys.Clock, std.sys.Random } fails { datadog.Error } {
+    available_slot(tracer)?
+    if !tracer.config.trace_enabled { return .None }
+    if active_span(tracer) is .Some(parent) {
+        let index = tracer.active_traces[parent.group].trace.child(parent.index, name)?
+        tracer.active_traces[parent.group].open += 1
+        return .Some(register_span(mut tracer, parent.group, index))
+    }
+    if buffered_traces(tracer) >= tracer.config.max_traces { fail .Full }
+    let .Some(trace) = tracer.trace(name)? else { return .None }
+    .Some(add_active_trace(mut tracer, move trace))
+}
+
+priv fn incoming_active(mut tracer: Tracer, name: str, headers: Map<str, str>) -> Option<datadog.SpanHandle>
+    needs { std.sys.Clock, std.sys.Random } fails { datadog.Error } {
+    available_slot(tracer)?
+    if !tracer.config.trace_enabled { return .None }
+    if buffered_traces(tracer) >= tracer.config.max_traces { fail .Full }
+    let .Some(trace) = tracer.incoming(name, headers)? else { return .None }
+    .Some(add_active_trace(mut tracer, move trace))
+}
+
+priv fn finish_active(mut tracer: Tracer, handle: datadog.SpanHandle)
+    needs { std.sys.Clock } fails { datadog.Error } {
+    let position = span_position(tracer, handle)?
+    let span = tracer.active_spans[position]
+    tracer.active_traces[span.group].trace.finish(span.index)?
+    let _ = tracer.active_spans.remove(position) catch { _ => fail .Closed }
+    tracer.active_traces[span.group].open -= 1
+    if tracer.active_traces[span.group].open > 0 { return }
+
+    let finished = tracer.active_traces.swap_remove(span.group) catch { _ => fail .Closed }
+    let moved_from = tracer.active_traces.len()
+    for active in mut tracer.active_spans {
+        if active.group == moved_from { active.group = span.group }
+    }
+    tracer.pending.push(move finished.trace)
+}

@@ -1,0 +1,121 @@
+namespace datadog.tracer
+
+/// Lifecycle of the tracer installed by Scope. Flush before leaving the scope.
+pub shareable service Control {
+    fn flush() fails { datadog.Error };
+    fn stop() fails { datadog.Error };
+    fn take_traces() -> Vec<datadog.Trace>;
+}
+
+priv fn lock_tracer(move tracer: Tracer) -> std.sync.Mutex<Tracer> {
+    std.sync.Mutex.new<Tracer>(move tracer)
+}
+
+priv fn release(move state: std.sync.Mutex<Tracer>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// Provide one tracer to all code inside the scope. The caller controls delivery through Control.
+pub layer Scope(move tracer: Tracer): datadog.Tracing, datadog.Spans, Control
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let state: std.sync.Mutex<Tracer> = lock_tracer(move tracer)
+    defer release(move state)
+
+    fn trace(name: str, parent: Option<datadog.Context>) -> Option<datadog.Trace> fails { datadog.Error } {
+        state.with({ t => try t.trace(name, parent) })?
+    }
+
+    fn incoming(name: str, headers: Map<str, str>) -> Option<datadog.Trace> fails { datadog.Error } {
+        state.with({ t => try t.incoming(name, headers) })?
+    }
+
+    fn inject(context: datadog.Context) -> Map<str, str> {
+        state.with({ t => t.inject(context) })
+    }
+
+    fn finish(mut trace: datadog.Trace, index: u64) fails { datadog.Error } {
+        trace.finish(index)?
+    }
+
+    fn submit(trace: datadog.Trace) fails { datadog.Error } {
+        state.with({ mut t => try t.submit(trace) })?
+    }
+
+    fn submit_batch(traces: [datadog.Trace]) fails { datadog.Error } {
+        state.with({ mut t => try t.submit_batch(traces) })?
+    }
+
+    fn installed() -> bool { true }
+
+    fn current() -> Option<datadog.Context> {
+        state.with({ t => active_context(t) })
+    }
+
+    fn begin(name: str) -> Option<datadog.SpanHandle> fails { datadog.Error } {
+        state.with({ mut t => try begin_active(mut t, name) })?
+    }
+
+    fn begin_request(name: str, headers: Map<str, str>) -> Option<datadog.SpanHandle> fails { datadog.Error } {
+        state.with({ mut t => try incoming_active(mut t, name, headers) })?
+    }
+
+    fn context(span: datadog.SpanHandle) -> datadog.Context fails { datadog.Error } {
+        state.with({ t => try {
+            let active = t.active_spans[span_position(t, span)?]
+            t.active_traces[active.group].trace.context(active.index)?
+        } })?
+    }
+
+    fn tag(span: datadog.SpanHandle, key: str, value: str) fails { datadog.Error } {
+        state.with({ mut t => try {
+            let active = t.active_spans[span_position(t, span)?]
+            t.active_traces[active.group].trace.tag(active.index, key, value)?
+        } })?
+    }
+
+    fn tag_current(key: str, value: str) fails { datadog.Error } {
+        state.with({ mut t => try {
+            if active_span(t) is .Some(active) {
+                t.active_traces[active.group].trace.tag(active.index, key, value)?
+            }
+        } })?
+    }
+
+    fn error(span: datadog.SpanHandle, kind: str, message: str) fails { datadog.Error } {
+        state.with({ mut t => try {
+            let active = t.active_spans[span_position(t, span)?]
+            t.active_traces[active.group].trace.error(active.index, kind, message)?
+        } })?
+    }
+
+    fn http(span: datadog.SpanHandle, method: str, route: str, status: u64) fails { datadog.Error } {
+        state.with({ mut t => try {
+            let active = t.active_spans[span_position(t, span)?]
+            t.active_traces[active.group].trace.http(active.index, method, route, status)?
+        } })?
+    }
+
+    fn sql(span: datadog.SpanHandle, system: str, resource: str) fails { datadog.Error } {
+        state.with({ mut t => try {
+            let active = t.active_spans[span_position(t, span)?]
+            t.active_traces[active.group].trace.sql(active.index, system, resource)?
+        } })?
+    }
+
+    fn end(span: Option<datadog.SpanHandle>) fails { datadog.Error } {
+        let .Some(handle) = span else { return }
+        state.with({ mut t => try finish_active(mut t, handle) })?
+    }
+
+    fn flush() fails { datadog.Error } {
+        state.with({ mut t => try t.flush() })?
+    }
+
+    fn stop() fails { datadog.Error } {
+        state.with({ mut t => try t.stop() })?
+    }
+
+    fn take_traces() -> Vec<datadog.Trace> {
+        state.with({ mut t => t.take_traces() })
+    }
+}
